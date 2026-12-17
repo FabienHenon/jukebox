@@ -32,6 +32,8 @@ defmodule Jukebox.Hardware.ConfigTest do
       assert config.brightness.status == :disabled
       assert config.brightness.backend == :disabled
       assert config.strip == %{status: :enabled, control: :power, wled_url: nil, errors: []}
+      assert config.ambience.status == :disabled
+      assert config.ambience.errors == []
       assert config.power.client == "/usr/local/sbin/jukebox-power-controller.py"
       assert config.power.state_file == "/run/jukebox-power/state.json"
       assert config.power.source == :controller
@@ -76,6 +78,32 @@ defmodule Jukebox.Hardware.ConfigTest do
       assert config.buttons.status == :disabled
       assert config.buttons.mapping == %{}
       assert config.strip.control == :power
+
+      # The strip following the screen: every variable is in the file, with
+      # the application's own defaults, and the whole thing is off.
+      for name <- Config.ambience_variables() do
+        assert Map.has_key?(env, name), "#{name} is missing from ops/jukebox.env.example"
+      end
+
+      assert env["JUKEBOX_WLED_AMBIENCE_ENABLED"] == "false"
+      assert env["JUKEBOX_WLED_URL"] == ""
+      assert config.ambience.status == :disabled
+
+      assert Config.from_env(
+               Map.merge(env, %{
+                 "JUKEBOX_WLED_AMBIENCE_ENABLED" => "true",
+                 "JUKEBOX_WLED_URL" => "http://192.168.1.50"
+               })
+             ).ambience ==
+               Config.from_env(%{
+                 "JUKEBOX_WLED_AMBIENCE_ENABLED" => "true",
+                 "JUKEBOX_WLED_URL" => "http://192.168.1.50"
+               }).ambience
+
+      # No Wi-Fi name, password or address of a real network in the example.
+      example = File.read!("ops/jukebox.env.example")
+      refute example =~ ~r/^[A-Z_]*(SSID|PSK|WIFI|PASSPHRASE)[A-Z_]*=/m
+      refute example =~ ~r/^JUKEBOX_WLED_[A-Z_]*(PASSWORD|SECRET|TOKEN)/m
 
       assert config.brightness == %{
                status: :enabled,
@@ -497,6 +525,170 @@ defmodule Jukebox.Hardware.ConfigTest do
       described = inspect(Config.describe(config))
       refute described =~ "hunter2"
       assert described =~ "http://wled.local"
+    end
+  end
+
+  describe "the strip following the screen" do
+    @on %{"JUKEBOX_WLED_AMBIENCE_ENABLED" => "true", "JUKEBOX_WLED_URL" => "http://192.168.1.50"}
+
+    test "is off unless asked for, and then nothing else about it is checked" do
+      assert Config.from_env(%{}).ambience.status == :disabled
+
+      config =
+        Config.from_env(%{
+          "JUKEBOX_WLED_AMBIENCE_ENABLED" => "false",
+          "JUKEBOX_WLED_URL" => "not an address",
+          "JUKEBOX_WLED_SEGMENT_ID" => "many",
+          "JUKEBOX_WLED_FOLLOW_TEMPO" => "perhaps"
+        })
+
+      assert config.ambience.status == :disabled
+      assert config.ambience.errors == []
+      assert config.ambience.wled_url == nil
+      assert Config.errors(config) == []
+    end
+
+    test "enabled with an address: the documented defaults" do
+      assert Config.from_env(@on).ambience == %{
+               status: :enabled,
+               wled_url: "http://192.168.1.50",
+               control: :power,
+               follow_theme: true,
+               follow_tempo: true,
+               segment_id: 0,
+               transition_ms: 1_500,
+               debounce_ms: 250,
+               timeout_ms: 1_500,
+               tempo_interval_ms: 500,
+               tempo_smoothing_ms: 2_000,
+               tempo_hold_ms: 2_000,
+               tempo_fallback_ms: 3_000,
+               tempo_min_sx_delta: 3,
+               errors: []
+             }
+    end
+
+    test "every value can be set" do
+      ambience =
+        Config.from_env(
+          Map.merge(@on, %{
+            "JUKEBOX_STRIP_CONTROL" => "wled",
+            "JUKEBOX_WLED_FOLLOW_THEME" => "false",
+            "JUKEBOX_WLED_FOLLOW_TEMPO" => "no",
+            "JUKEBOX_WLED_SEGMENT_ID" => "2",
+            "JUKEBOX_WLED_TRANSITION_MS" => "0",
+            "JUKEBOX_WLED_DEBOUNCE_MS" => "400",
+            "JUKEBOX_WLED_TIMEOUT_MS" => "3000",
+            "JUKEBOX_WLED_TEMPO_UPDATE_INTERVAL_MS" => "1000",
+            "JUKEBOX_WLED_TEMPO_SMOOTHING_MS" => "4000",
+            "JUKEBOX_WLED_TEMPO_HOLD_MS" => "0",
+            "JUKEBOX_WLED_TEMPO_FALLBACK_MS" => "5000",
+            "JUKEBOX_WLED_TEMPO_MIN_SX_DELTA" => "5"
+          })
+        ).ambience
+
+      assert %{
+               status: :enabled,
+               control: :wled,
+               follow_theme: false,
+               follow_tempo: false,
+               segment_id: 2,
+               transition_ms: 0,
+               debounce_ms: 400,
+               timeout_ms: 3_000,
+               tempo_interval_ms: 1_000,
+               tempo_smoothing_ms: 4_000,
+               tempo_hold_ms: 0,
+               tempo_fallback_ms: 5_000,
+               tempo_min_sx_delta: 5
+             } = ambience
+    end
+
+    test "enabled without a usable address is an error, and the rest keeps working" do
+      config = Config.from_env(%{"JUKEBOX_WLED_AMBIENCE_ENABLED" => "true"})
+
+      assert config.ambience.status == :error
+
+      assert config.ambience.errors == [
+               "JUKEBOX_WLED_AMBIENCE_ENABLED=true needs JUKEBOX_WLED_URL"
+             ]
+
+      assert "ambience: JUKEBOX_WLED_AMBIENCE_ENABLED=true needs JUKEBOX_WLED_URL" in Config.errors(
+               config
+             )
+
+      # The strip button (power mode) does not need the address and is untouched.
+      assert config.strip == %{status: :enabled, control: :power, wled_url: nil, errors: []}
+
+      for bad <- [
+            "192.168.1.50",
+            "ftp://wled.local",
+            "http://wled.local/json/state",
+            "http://wled.local?x=1"
+          ] do
+        ambience = Config.from_env(%{@on | "JUKEBOX_WLED_URL" => bad}).ambience
+        assert ambience.status == :error, "#{inspect(bad)} was accepted"
+        assert ambience.wled_url == nil
+      end
+    end
+
+    test "values out of range, or not numbers, are errors and never a silent default" do
+      for {name, bad} <- [
+            {"JUKEBOX_WLED_AMBIENCE_ENABLED", "maybe"},
+            {"JUKEBOX_WLED_FOLLOW_THEME", "2"},
+            {"JUKEBOX_WLED_FOLLOW_TEMPO", "sometimes"},
+            {"JUKEBOX_WLED_SEGMENT_ID", "32"},
+            {"JUKEBOX_WLED_SEGMENT_ID", "-1"},
+            {"JUKEBOX_WLED_SEGMENT_ID", "0x1"},
+            {"JUKEBOX_WLED_TRANSITION_MS", "10001"},
+            {"JUKEBOX_WLED_TRANSITION_MS", "1.5"},
+            {"JUKEBOX_WLED_DEBOUNCE_MS", "5001"},
+            {"JUKEBOX_WLED_TIMEOUT_MS", "199"},
+            {"JUKEBOX_WLED_TIMEOUT_MS", "5001"},
+            {"JUKEBOX_WLED_TEMPO_UPDATE_INTERVAL_MS", "499"},
+            {"JUKEBOX_WLED_TEMPO_UPDATE_INTERVAL_MS", "10001"},
+            {"JUKEBOX_WLED_TEMPO_SMOOTHING_MS", "0"},
+            {"JUKEBOX_WLED_TEMPO_HOLD_MS", "60001"},
+            {"JUKEBOX_WLED_TEMPO_FALLBACK_MS", "0"},
+            {"JUKEBOX_WLED_TEMPO_MIN_SX_DELTA", "0"},
+            {"JUKEBOX_WLED_TEMPO_MIN_SX_DELTA", "256"}
+          ] do
+        ambience = Config.from_env(Map.put(@on, name, bad)).ambience
+        assert ambience.status == :error, "#{name}=#{bad} was accepted"
+        assert [error] = ambience.errors
+        assert error =~ name
+      end
+    end
+
+    test "the speed can never be asked for more than twice a second" do
+      assert Config.from_env(Map.put(@on, "JUKEBOX_WLED_TEMPO_UPDATE_INTERVAL_MS", "500")).ambience.status ==
+               :enabled
+
+      assert Config.from_env(Map.put(@on, "JUKEBOX_WLED_TEMPO_UPDATE_INTERVAL_MS", "250")).ambience.status ==
+               :error
+    end
+
+    test "a strip control that is itself wrong stops the following, not the display" do
+      config = Config.from_env(Map.put(@on, "JUKEBOX_STRIP_CONTROL", "pwm"))
+      assert config.strip.status == :error
+      assert config.ambience.status == :error
+    end
+
+    test "who switches the strip is taken from the strip button's setting" do
+      assert Config.from_env(@on).ambience.control == :power
+
+      assert Config.from_env(Map.put(@on, "JUKEBOX_STRIP_CONTROL", "wled")).ambience.control ==
+               :wled
+    end
+
+    test "credentials in the address stay out of the description" do
+      config = Config.from_env(%{@on | "JUKEBOX_WLED_URL" => "http://admin:hunter2@wled.local"})
+      assert config.ambience.status == :enabled
+
+      described = inspect(Config.describe(config))
+      refute described =~ "hunter2"
+      assert described =~ "http://wled.local"
+      refute Enum.join(Config.errors(config)) =~ "hunter2"
     end
   end
 end

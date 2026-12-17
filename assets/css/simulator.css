@@ -285,3 +285,52 @@
 .sim-table tr + tr {
   border-top: 1px solid rgba(48, 35, 61, 0.08);
 }
+
+/* LED strip card: the colours of the palette, and the requests sent to WLED. */
+.sim-swatch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  margin-left: 0.6rem;
+  font-size: 0.78rem;
+  color: #6b5a78;
+  font-variant-numeric: tabular-nums;
+}
+
+.sim-swatch i {
+  width: 0.95rem;
+  height: 0.95rem;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px rgba(48, 35, 61, 0.18);
+}
+
+/* The colours actually sent to the strip. */
+.sim-swatch--sent {
+  color: #30233d;
+  font-weight: 700;
+}
+
+/* The twenty latest requests: a window on them, not the whole card. */
+.sim-log--requests {
+  max-height: 22rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.sim-log--requests li {
+  flex-wrap: wrap;
+  gap: 0.15rem 0.75rem;
+  padding: 0.25rem 0;
+}
+
+.sim-log--requests li + li {
+  border-top: 1px solid rgba(48, 35, 61, 0.08);
+}
+
+.sim-log__body {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 0.74rem;
+  overflow-wrap: anywhere;
+  flex-basis: 100%;
+  color: #6b5a78;
+}

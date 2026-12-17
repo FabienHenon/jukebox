@@ -32,7 +32,7 @@ defmodule Jukebox.AudioAnalysis.NativeSource do
   alias Jukebox.AudioAnalysis.{Frame, RateLimiter}
 
   @default_socket "/run/jukebox/audio-analysis.sock"
-  @default_stale_ms 500
+  @default_stale_ms AudioAnalysis.default_stale_ms()
   @default_retry_ms 5_000
   # Rejected payloads are reported at most this often, with a count.
   @reject_log_ms 30_000

@@ -34,6 +34,14 @@ defmodule Jukebox.Hardware.Lights do
   After a restart nothing is replayed: the current state is simply read again.
   In WLED mode the last state requested with the button is remembered (in
   memory only) and restored when WLED comes back after a standby.
+
+  With `:clear_wled_on_standby` (set when the strip follows the screen, see
+  `Jukebox.Hardware.Ambience`) a strip that is on in WLED is also switched off
+  *in WLED* when a standby or a shutdown begins, and back on at the wake-up.
+  The WLED controller keeps its own power during a standby, so without this
+  it would go on rendering to a strip whose supply is cut. The request is a
+  courtesy to WLED: the power controller cuts the supply on its own, whether
+  or not WLED answers.
   """
 
   use GenServer
@@ -66,6 +74,10 @@ defmodule Jukebox.Hardware.Lights do
     * `:report` - two-arity function told the final outcome of each press
       (default `Jukebox.Commands.report/2`)
     * `:wled_req_options` - extra `Req` options for the WLED calls (tests)
+    * `:wled_lane` - the queue the WLED calls go through; shared with
+      `Jukebox.Hardware.Ambience` so that one request at a time reaches the
+      controller (default: a queue of its own)
+    * `:clear_wled_on_standby` - see above (default `false`)
     * `:confirm_ms`, `:wled_sync_ms` - timings (tests)
   """
   def start_link(opts) do
@@ -98,7 +110,17 @@ defmodule Jukebox.Hardware.Lights do
     # Linked: a lane that dies takes this process with it and both are
     # restarted together, instead of leaving presses without an answer.
     {:ok, power_lane} = Lane.start_link(max_queue: 4, job_timeout_ms: 5_000)
-    {:ok, wled_lane} = Lane.start_link(max_queue: 3, job_timeout_ms: 10_000)
+
+    wled_lane =
+      case Keyword.get(opts, :wled_lane) do
+        nil ->
+          {:ok, lane} = Lane.start_link(max_queue: 3, job_timeout_ms: 10_000)
+          lane
+
+        shared ->
+          shared
+      end
+
     Monitor.subscribe(pubsub)
 
     state = %{
@@ -106,6 +128,7 @@ defmodule Jukebox.Hardware.Lights do
       strip_errors: strip.errors,
       wled_url: strip.wled_url,
       wled_req_options: Keyword.get(opts, :wled_req_options, []),
+      clear_wled_on_standby?: Keyword.get(opts, :clear_wled_on_standby, false),
       power_command: Keyword.fetch!(opts, :power_command),
       monitor: monitor,
       pubsub: pubsub,
@@ -260,6 +283,18 @@ defmodule Jukebox.Hardware.Lights do
     {:noreply, submit_wled_sync(state, %{sync | attempt: sync.attempt + 1})}
   end
 
+  def handle_info({:wled_standby_off, outcome}, state) do
+    case outcome do
+      {:done, {:ok, _on}} ->
+        {:noreply, state}
+
+      other ->
+        # Nothing depends on it: the supply is cut by the power controller.
+        Logger.info("[lights] WLED was not switched off for the standby: #{inspect(other)}")
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:wled_restore, outcome}, state) do
     case outcome do
       {:done, {:ok, on}} ->
@@ -408,7 +443,7 @@ defmodule Jukebox.Hardware.Lights do
         true -> state
       end
 
-    state |> check_awaiting() |> ensure_rail(snapshot)
+    state |> clear_wled(previous, snapshot) |> check_awaiting() |> ensure_rail(snapshot)
   end
 
   defp woke_up(%{strip: :wled} = state) do
@@ -419,11 +454,41 @@ defmodule Jukebox.Hardware.Lights do
   defp woke_up(state), do: state
 
   # The strip supply is cut in standby, so nothing is known about WLED any more.
+  # When WLED is to be switched off for the standby, the state it was in is
+  # what the wake-up restores, also when the button was never pressed.
   defp went_down(%{strip: :wled} = state) do
-    %{state | wled: %{state.wled | confirmed: nil, sync: nil}}
+    requested =
+      if state.clear_wled_on_standby? and state.wled.requested == nil,
+        do: state.wled.confirmed,
+        else: state.wled.requested
+
+    %{state | wled: %{state.wled | requested: requested, confirmed: nil, sync: nil}}
   end
 
   defp went_down(state), do: state
+
+  # A standby or a shutdown has begun (a known one: an unreadable power state
+  # says nothing) and the strip was on in WLED: switch it off there too.
+  defp clear_wled(
+         %{strip: :wled, clear_wled_on_standby?: true, wled: %{requested: true}} = state,
+         previous,
+         %{fresh?: true, mode: mode}
+       )
+       when mode in [:standby, :shutting_down] do
+    if previous == nil or previous.mode != mode do
+      %{wled_url: url, wled_req_options: req_options} = state
+
+      Lane.submit(
+        state.wled_lane,
+        fn -> Wled.set_on(url, false, req_options: req_options) end,
+        reply_to: {self(), :wled_standby_off}
+      )
+    end
+
+    state
+  end
+
+  defp clear_wled(state, _previous, _snapshot), do: state
 
   defp submit_wled_sync(state, sync) do
     %{monitor: monitor, wled_url: url, wled_req_options: req_options} = state

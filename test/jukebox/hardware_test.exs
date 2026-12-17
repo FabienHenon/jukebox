@@ -341,6 +341,9 @@ defmodule Jukebox.HardwareTest do
             Brightness.Desired,
             Power.Simulated,
             Power.Monitor,
+            Hardware.Lane.Wled,
+            Hardware.Wled.Simulated,
+            Hardware.Ambience,
             Hardware.Lights,
             Hardware.Brightness,
             Hardware.Buttons,
@@ -349,9 +352,98 @@ defmodule Jukebox.HardwareTest do
         assert id in ids, "#{inspect(id)} is not supervised"
       end
 
+      # The strip's two users of WLED come after the queue they share, and
+      # the ambience last of all.
+      position = fn id -> Enum.find_index(Enum.reverse(ids), &(&1 == id)) end
+      assert position.(Hardware.Lane.Wled) < position.(Hardware.Lights)
+      assert position.(Hardware.Lights) < position.(Hardware.Ambience)
+      assert List.first(ids) == Hardware.Ambience
+
       # One input adapter, and one only.
       assert Enum.count(ids, &(&1 in [Input, Jukebox.Inputs.Evdev])) == 1
       assert Enum.all?(children, fn {_id, pid, _type, _modules} -> is_pid(pid) end)
+    end
+  end
+
+  describe "the strip following the screen, end to end" do
+    alias Jukebox.Hardware.Ambience
+    alias Jukebox.Hardware.Ambience.Effects
+    alias Jukebox.Hardware.Wled.Simulated, as: PretendWled
+
+    setup do
+      on_exit(fn -> PretendWled.set_mode(:ok) end)
+      Animation.set(:waves)
+      PretendWled.reset()
+      for flag <- [:enabled, :follow_theme, :follow_tempo], do: Ambience.set(flag, true)
+      Ambience.refresh()
+      eventually(fn -> Ambience.status().sync == :active end)
+      :ok
+    end
+
+    defp strip, do: hd(PretendWled.snapshot().state["seg"])
+
+    test "status/0 shows it, and its address without anything secret" do
+      status = Hardware.status()
+
+      assert %{status: :enabled, control: :power, wled_url: "http://wled.simulated"} =
+               status.config.ambience
+
+      assert %{
+               sync: :active,
+               configuration: :enabled,
+               control: :power,
+               power: %{state: :lit},
+               palette: %{strip: [_primary, _secondary, _accent]},
+               effect: %{name: "Colorwaves", fx: 67},
+               segment: %{id: 0, status: :ok},
+               device: %{name: "Simulated WLED"},
+               # The audio analysis is off in tests: no tempo is followed.
+               tempo: %{status: :disabled, source: :disabled},
+               requests: [_latest | _earlier]
+             } = status.ambience
+
+      refute Map.has_key?(status.recent_error, :ambience) and status.recent_error.ambience
+    end
+
+    test "the animation button reaches the strip, and the power controller hears nothing of it" do
+      before = Power.Simulated.commands()
+      Input.tap(@animation)
+
+      assert_receive {:command_feedback,
+                      %{command: :cycle_animation, result: {:ok, {:animation, :chase}}}}
+
+      eventually(fn -> strip()["fx"] == Effects.for_mode(:chase).fx end)
+      assert %{"pal" => 0, "ix" => 110, "sx" => 70} = strip()
+      assert Power.Simulated.commands() == before
+      Process.sleep(100)
+    end
+
+    test "standby switches WLED off and the wake-up restores the current style" do
+      Power.Simulated.set_mode(:standby)
+      Power.Monitor.snapshot()
+      eventually(fn -> PretendWled.snapshot().state["on"] == false end)
+      assert %{sync: :suppressed} = Hardware.status().ambience
+
+      Animation.set(:party)
+      Power.Simulated.set_mode(:awake)
+      Power.Monitor.snapshot()
+      eventually(fn -> PretendWled.snapshot().state["on"] == true and strip()["fx"] == 68 end)
+    end
+
+    test "an unreachable WLED shows as the strip's recent error, and nothing else stops" do
+      capture_log(fn ->
+        PretendWled.set_mode(:down)
+        Animation.set(:chase)
+        eventually(fn -> Hardware.status().ambience.sync == :offline end)
+
+        assert %{reason: :unreachable} = Hardware.status().recent_error.ambience
+        assert Hardware.request(:toggle_disco) == {:ok, :accepted}
+        assert_receive {:command_feedback, %{command: :toggle_disco, result: {:ok, _light}}}
+      end)
+
+      PretendWled.set_mode(:ok)
+      eventually(fn -> Hardware.status().ambience.sync == :active end, 20_000)
+      assert strip()["fx"] == 54
     end
   end
 end

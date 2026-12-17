@@ -70,6 +70,10 @@ Jukebox.Commands ◄──── Jukebox.Hardware.Buttons ◄── Jukebox.Inpu
         ├──► Jukebox.RemoteControls.Shairport ──► MQTT remote topic ──► Shairport Sync ──► iPhone
         ├──► Jukebox.Animation (animation style)
         └──► Jukebox.Hardware.{Lights, Brightness} ──► power controller / WLED / X11 output (xrandr)
+
+kiosk browser (artwork colours) ──► Jukebox.Theme ──┐
+Jukebox.Animation (style) ──────────────────────────┼─► Jukebox.Hardware.Ambience ──► WLED (optional, off by default)
+Jukebox.AudioAnalysis (tempo) ──────────────────────┘     only while the strip is lit
 ```
 
 ### Modules
@@ -89,6 +93,8 @@ Jukebox.Commands ◄──── Jukebox.Hardware.Buttons ◄── Jukebox.Inpu
 | `Jukebox.Input`, `Jukebox.Input.Debounce`, `Jukebox.Inputs.{Noop, Fake}` | Semantic input boundary for development and tests, per-command debouncing, and its two adapters. |
 | `Jukebox.Inputs.{Evdev, Simulated}`, `priv/hardware/xinmo_evdev.py` | The physical buttons' input adapters: one Linux input device read by a small Python helper run as a port, or raw key events injected by hand. |
 | `Jukebox.Hardware`, `Jukebox.Hardware.{Config, Supervisor, Buttons, Lights, Brightness, Lane, Exec, Wled}`, `Jukebox.Hardware.Brightness.{Desired, Xrandr}`, `Jukebox.Hardware.Power.{Monitor, StateFile, Client}` | The physical controls ([docs/physical-controls.md](docs/physical-controls.md)): environment parsing that never raises, the button dispatcher (debounce, mapping, standby rule), lights through the power controller or WLED, software dimming of the X11 output with `xrandr` (the chosen value held in memory, applied when awake and X11 is ready, verified by read-back), bounded queues, a process runner with real deadlines, and the reader of the power controller's state. `Jukebox.Hardware.status/0` is the diagnostic entry point. |
+| `Jukebox.Theme`, `Jukebox.Theme.Palette` | Owner of the palette the screen shows: the colours the kiosk's browser extracted from the artwork, reported over its LiveView connection (loopback only) and validated, or the CSS defaults. |
+| `Jukebox.Hardware.Ambience`, `Jukebox.Hardware.Ambience.{Core, Effects, Tempo}`, `Jukebox.Hardware.Wled.Simulated` | Optional: the LED strip follows the screen through WLED ([docs/wled-ambience.md](docs/wled-ambience.md)). One coordinator composes palette, animation style and tempo into single requests, only while the strip is lit; `Core` is its pure state machine (debounce, rate limits, retries, power rules), `Effects` the style-to-effect and tempo-to-speed tables, `Tempo` the filter of the analyser's estimate, `Wled.Simulated` the pretend controller of development and tests. It shares one request queue with the strip button's WLED calls. |
 | `ops/hardware/jukebox-power-controller.py` | The root power controller (Power button on GPIO3, amplifier and light outputs, display sleep, shutdown) and its client. A separate systemd service, independent of Phoenix. |
 | `Jukebox.AudioAnalysis`, `Jukebox.AudioAnalysis.Frame`, `Jukebox.AudioAnalysis.Source` / `Jukebox.AudioAnalysis.{NativeSource, SimulatedSource, DisabledSource}` | Audio-analysis boundary: validated frames (loudness, bass, attacks, beats, tempo, confidence) published on PubSub, from the native analyser's Unix socket, from a deterministic simulation, or not at all. |
 | `native/jukebox_audio_analyzer` | The native analyser (C, aubio): reads the PCM that Shairport Sync plays, through an ALSA tap, and sends the frames. Not part of the release; built on the Pi. |
@@ -253,9 +259,16 @@ scaled live preview of the kiosk at 1920×1080, 1280×720 and 1024×600:
   controller between awake, standby and absent, take a pretend X server down
   or through a restart, and read the hardware status (lights and software
   dimming as confirmed, input device, counters);
-- drive the simulated audio analyser: a clear beat at five tempos, free tempo
+- drive the simulated audio analyser: a clear beat at seven tempos, free tempo
   (beats below the confidence threshold), silence, or no analyser at all, to
-  see each fallback of the audio-reactive animation.
+  see each fallback of the audio-reactive animation; and, for the LED strip, a
+  tempo that drifts, wobbles, jumps to half and double, or is reported without
+  confidence;
+- watch the LED strip follow the screen on a pretend WLED controller: the
+  palette and where it comes from, the effect of each style, the tempo as
+  received, filtered and turned into a speed, every request with its body and
+  outcome; make the controller unreachable, slow, restarted or changed by
+  hand, give it a firmware without an effect, and flip the three switches.
 
 ## Configuration
 
@@ -287,6 +300,11 @@ JUKEBOX_BRIGHTNESS_DEFAULT=1.0  JUKEBOX_BRIGHTNESS_TIMEOUT_MS=3000
 JUKEBOX_POWER_CLIENT=/usr/local/sbin/jukebox-power-controller.py
 JUKEBOX_POWER_STATE_FILE=/run/jukebox-power/state.json
 JUKEBOX_STRIP_CONTROL=power|wled  JUKEBOX_WLED_URL=
+JUKEBOX_WLED_AMBIENCE_ENABLED=false  JUKEBOX_WLED_FOLLOW_THEME=true  JUKEBOX_WLED_FOLLOW_TEMPO=true
+JUKEBOX_WLED_SEGMENT_ID=0  JUKEBOX_WLED_TRANSITION_MS=1500  JUKEBOX_WLED_DEBOUNCE_MS=250
+JUKEBOX_WLED_TIMEOUT_MS=1500  JUKEBOX_WLED_TEMPO_UPDATE_INTERVAL_MS=500
+JUKEBOX_WLED_TEMPO_SMOOTHING_MS=2000  JUKEBOX_WLED_TEMPO_HOLD_MS=2000
+JUKEBOX_WLED_TEMPO_FALLBACK_MS=3000  JUKEBOX_WLED_TEMPO_MIN_SX_DELTA=3
 ```
 
 Development uses the simulated audio source; production has audio analysis
@@ -299,6 +317,13 @@ brightness or the strip control with a logged explanation, and never stops the
 display or the music. Brightness is X11 software dimming (`xrandr`), not the
 monitor's backlight.
 See [docs/physical-controls.md](docs/physical-controls.md).
+
+The `JUKEBOX_WLED_*` block makes the LED strip follow the screen's colours,
+the animation style and the tempo of the music through its WLED controller.
+It is off by default, sends nothing while the strip is off or the jukebox is
+in standby, and never changes WLED's brightness, presets or settings. In
+development it runs against a pretend controller.
+See [docs/wled-ambience.md](docs/wled-ambience.md).
 
 ## Raspberry Pi deployment
 
@@ -316,6 +341,10 @@ See [docs/raspberry-pi.md](docs/raspberry-pi.md) and the templates under
 - `ops/hardware/` – the power controller, its systemd unit and its installer
   (with rollback); buttons, brightness and lights are commissioned with
   [docs/physical-controls.md](docs/physical-controls.md)
+
+The LED strip following the screen needs no file from `ops/` beyond the
+environment block; its setup, rollout and rollback are in
+[docs/wled-ambience.md](docs/wled-ambience.md).
 
 ## Project layout
 

@@ -527,4 +527,112 @@ defmodule JukeboxWeb.JukeboxLiveTest do
       assert Process.alive?(view.pid)
     end
   end
+
+  describe "the colours of the artwork, for the LED strip" do
+    alias Jukebox.Theme
+    alias Jukebox.Theme.Palette
+
+    @colors %{
+      "primary" => [340, 60, 78],
+      "secondary" => [200, 55, 78],
+      "accent" => [340, 65, 56],
+      "accent_soft" => [340, 60, 70]
+    }
+
+    # The owner of the palette is shared with the other tests, and keeps the
+    # colours of an artwork for a moment after it is gone: start from the
+    # defaults.
+    defp default_palette do
+      Theme.set_artwork("no-artwork")
+      :ok = Theme.report("no-artwork", nil)
+    end
+
+    setup do
+      default_palette()
+      on_exit(&default_palette/0)
+      play_track(Catalog.track(0))
+      Theme.subscribe()
+      {:ok, artwork: Server.get_state().artwork.id}
+    end
+
+    test "the kiosk, connected from the jukebox itself, reports them once computed", %{
+      conn: conn,
+      artwork: artwork
+    } do
+      {:ok, view, _html} = live(conn, ~p"/")
+      assert has_element?(view, "[phx-hook=ArtworkPalette][data-palette-key='#{artwork}']")
+
+      render_hook(view, "artwork_palette", %{"key" => artwork, "colors" => @colors})
+
+      assert_receive {:theme_palette, %Palette{source: :artwork, key: ^artwork} = palette}
+      assert Theme.get() == palette
+      assert Palette.led_colors(palette) |> length() == 3
+    end
+
+    test "an artwork without usable colour reports none: the default colours", %{
+      conn: conn,
+      artwork: artwork
+    } do
+      {:ok, view, _html} = live(conn, ~p"/")
+      render_hook(view, "artwork_palette", %{"key" => artwork, "colors" => @colors})
+      assert_receive {:theme_palette, %Palette{source: :artwork}}
+
+      render_hook(view, "artwork_palette", %{"key" => artwork, "colors" => nil})
+      assert_receive {:theme_palette, %Palette{source: :default, key: ^artwork}}
+    end
+
+    test "a report for another artwork, or a malformed one, is dropped", %{
+      conn: conn,
+      artwork: artwork
+    } do
+      {:ok, view, _html} = live(conn, ~p"/")
+      before = Theme.get()
+
+      render_hook(view, "artwork_palette", %{"key" => "the-previous-artwork", "colors" => @colors})
+
+      render_hook(view, "artwork_palette", %{"key" => artwork, "colors" => %{"primary" => "red"}})
+
+      render_hook(view, "artwork_palette", %{
+        "key" => artwork,
+        "colors" => %{"accent" => [1, 2, 3]}
+      })
+
+      render_hook(view, "artwork_palette", %{"key" => %{"$gt" => ""}, "colors" => @colors})
+      render_hook(view, "artwork_palette", %{"colors" => @colors})
+      render_hook(view, "artwork_palette", %{"url" => "http://example.test", "key" => artwork})
+
+      refute_receive {:theme_palette, %Palette{source: :artwork}}, 100
+      assert Theme.get().colors == before.colors
+      assert render(view) =~ "jukebox"
+    end
+
+    test "a viewer on another machine cannot set the colours of the strip", %{
+      conn: conn,
+      artwork: artwork
+    } do
+      for address <- [{192, 168, 1, 20}, {10, 0, 0, 7}, {0x2001, 0xDB8, 0, 0, 0, 0, 0, 1}] do
+        viewer = Plug.Test.put_peer_data(conn, %{address: address, port: 50_000, ssl_cert: nil})
+        {:ok, view, _html} = live(viewer, ~p"/")
+
+        render_hook(view, "artwork_palette", %{"key" => artwork, "colors" => @colors})
+        refute_receive {:theme_palette, _palette}, 50
+        # It still sees the display.
+        assert has_element?(view, "[phx-hook=ArtworkPalette]")
+      end
+
+      assert Theme.get().source == :default
+    end
+
+    test "loopback written as IPv6 is the kiosk too", %{conn: conn, artwork: artwork} do
+      for address <- [{0, 0, 0, 0, 0, 0, 0, 1}, {0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 1}] do
+        default_palette()
+        Theme.set_artwork(artwork)
+        kiosk = Plug.Test.put_peer_data(conn, %{address: address, port: 50_000, ssl_cert: nil})
+        {:ok, view, _html} = live(kiosk, ~p"/")
+
+        render_hook(view, "artwork_palette", %{"key" => artwork, "colors" => @colors})
+        assert Theme.get().source == :artwork
+      end
+    end
+  end
 end

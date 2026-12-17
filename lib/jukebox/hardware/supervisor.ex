@@ -4,6 +4,7 @@ defmodule Jukebox.Hardware.Supervisor do
 
       desired brightness  ->  power state  ->  queues  ->  lights, brightness
                                                       ->  buttons  ->  input adapter
+                                                      ->  strip ambience (WLED)
 
   The strategy is `:rest_for_one`: when a process stops, the ones after it
   are restarted with it. In particular the input adapter restarts whenever the
@@ -16,17 +17,24 @@ defmodule Jukebox.Hardware.Supervisor do
   process, in a disabled state that explains itself in
   `Jukebox.Hardware.status/0`; only the input adapter is left out when the
   buttons are disabled.
+
+  The strip ambience (`Jukebox.Hardware.Ambience`) comes last: it depends on
+  everything before it and nothing depends on it, so a fault there restarts
+  nothing else. It shares one queue with the strip button's WLED calls
+  (`Jukebox.Hardware.Lane.Wled`), which is what keeps the requests to the
+  controller one at a time.
   """
 
   use Supervisor
 
   require Logger
 
-  alias Jukebox.Hardware.{Brightness, Buttons, Config, Lane, Lights}
+  alias Jukebox.Hardware.{Ambience, Brightness, Buttons, Config, Lane, Lights, Wled}
   alias Jukebox.Hardware.Power
 
   @transport_lane Jukebox.Hardware.Lane.Transport
   @local_lane Jukebox.Hardware.Lane.Local
+  @wled_lane Jukebox.Hardware.Lane.Wled
 
   def start_link(opts \\ []) do
     Supervisor.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
@@ -35,6 +43,10 @@ defmodule Jukebox.Hardware.Supervisor do
   @impl true
   def init(opts) do
     config = Keyword.get_lazy(opts, :config, &Config.load/0)
+    settings = Application.get_env(:jukebox, Jukebox.Hardware, [])
+    # :network (the controller at JUKEBOX_WLED_URL) or :simulated.
+    wled = Keyword.get_lazy(opts, :wled, fn -> Keyword.get(settings, :wled, :network) end)
+    req_options = if wled == :simulated, do: [plug: Wled.Simulated.plug()], else: []
     report(config)
 
     children =
@@ -51,13 +63,34 @@ defmodule Jukebox.Hardware.Supervisor do
           Supervisor.child_spec({Lane, name: @local_lane, max_queue: 8, ttl_ms: 1_500},
             id: @local_lane
           ),
-          {Lights, strip: config.strip, power_command: power_command(config)}
+          # Every request to the WLED controller, whoever makes it: one at a
+          # time. A request holds it for a few seconds at the very most.
+          Supervisor.child_spec({Lane, name: @wled_lane, max_queue: 6, job_timeout_ms: 10_000},
+            id: @wled_lane
+          )
+        ] ++
+        if(wled == :simulated, do: [Wled.Simulated], else: []) ++
+        [
+          {Lights,
+           strip: config.strip,
+           power_command: power_command(config),
+           wled_lane: @wled_lane,
+           wled_req_options: req_options,
+           clear_wled_on_standby: config.ambience.status == :enabled}
         ] ++
         brightness(config) ++
         [
           {Buttons,
            config: config.buttons, transport_lane: @transport_lane, local_lane: @local_lane}
-        ] ++ input(config.buttons)
+        ] ++
+        input(config.buttons) ++
+        [
+          {Ambience,
+           config: config.ambience,
+           lane: @wled_lane,
+           req_options: req_options,
+           allow_simulated_tempo: Keyword.get(settings, :allow_simulated, false)}
+        ]
 
     Supervisor.init(children, strategy: :rest_for_one, max_restarts: 10, max_seconds: 60)
   end

@@ -68,7 +68,13 @@ config :jukebox, :input, {Jukebox.Inputs.Noop, []}
 # (:controller, the state file of the root power controller, or :simulated)
 # and `allow_simulated` permits JUKEBOX_BUTTONS_SOURCE=simulated and
 # JUKEBOX_BRIGHTNESS_BACKEND=simulated; the simulations are for dev and test.
-config :jukebox, Jukebox.Hardware, env: %{}, power: :controller, allow_simulated: false
+# `wled` is where requests to the WLED controller go: :network (the address in
+# JUKEBOX_WLED_URL) or :simulated (a pretend controller, dev and test).
+config :jukebox, Jukebox.Hardware,
+  env: %{},
+  power: :controller,
+  allow_simulated: false,
+  wled: :network
 
 # In-memory artwork cache served at /artwork/:id.
 config :jukebox, Jukebox.Artwork.Store, max_bytes: 2_000_000, max_entries: 3

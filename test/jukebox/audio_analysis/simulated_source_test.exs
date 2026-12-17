@@ -26,7 +26,7 @@ defmodule Jukebox.AudioAnalysis.SimulatedSourceTest do
     end
 
     test "every value stays within bounds, in every profile" do
-      for profile <- [:steady, :free_tempo, :silent],
+      for profile <- SimulatedSource.profiles() -- [:down, :ramp, :jitter, :half_double],
           bpm <- [40, 112, 240],
           frame <- frames(profile: profile, bpm: bpm) do
         for field <- [:level, :bass, :onset, :confidence] do
@@ -88,6 +88,49 @@ defmodule Jukebox.AudioAnalysis.SimulatedSourceTest do
       gaps = beat_frames |> Enum.chunk_every(2, 1, :discard) |> Enum.map(fn [a, b] -> b - a end)
       assert length(gaps) > 10
       assert length(Enum.uniq(gaps)) > 1
+    end
+
+    test "the profiles for the LED strip: a tempo that drifts, wobbles, halves or is unsure" do
+      assert SimulatedSource.profiles() -- [:steady, :free_tempo, :silent, :down] ==
+               [:ramp, :jitter, :half_double, :low_confidence]
+
+      # A minute and a half at 20 frames per second.
+      long = fn profile ->
+        Enum.map(0..1_799, &SimulatedSource.frame_at(&1, profile: profile, bpm: 120))
+      end
+
+      for profile <- [:ramp, :jitter, :half_double, :low_confidence], frame <- long.(profile) do
+        for field <- [:level, :bass, :onset, :confidence] do
+          value = Map.fetch!(frame, field)
+
+          assert is_float(value) and value >= 0.0 and value <= 1.0,
+                 "#{profile} #{field} = #{value}"
+        end
+
+        assert frame.bpm == nil or (frame.bpm >= 30 and frame.bpm <= 300)
+      end
+
+      # Drifting: a quarter either side of the chosen tempo, slowly, and sure of it.
+      ramp = long.(:ramp)
+      tempos = Enum.map(ramp, & &1.bpm)
+      assert_in_delta Enum.min(tempos), 90, 1.0
+      assert_in_delta Enum.max(tempos), 150, 1.0
+      assert Enum.all?(ramp, &(&1.confidence >= 0.45))
+
+      for [a, b] <- Enum.chunk_every(tempos, 2, 1, :discard), do: assert(abs(b - a) < 0.5)
+
+      # Wobbling: a few percent around it, never a quarter away.
+      jitter = Enum.map(long.(:jitter), & &1.bpm)
+      assert Enum.min(jitter) > 112 and Enum.max(jitter) < 128
+      assert length(Enum.uniq(jitter)) > 50
+
+      # Halving for less than a second, then doubling for good: every 12 s.
+      half_double = long.(:half_double) |> Enum.take(240) |> Enum.map(& &1.bpm)
+      assert Enum.frequencies(half_double) == %{120.0 => 152, 60.0 => 8, 240.0 => 80}
+
+      # Unsure: the right tempo, below the confidence the lights ask for.
+      low = long.(:low_confidence)
+      assert Enum.all?(low, &(&1.bpm == 120.0 and &1.confidence < 0.45))
     end
 
     test "silence is silence, and a downed analyser sends nothing" do

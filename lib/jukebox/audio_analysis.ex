@@ -28,6 +28,7 @@ defmodule Jukebox.AudioAnalysis do
   @default_publish_rate 20
   @default_visual_delay_ms 120
   @default_beat_confidence_threshold 0.45
+  @default_stale_ms 500
 
   @type settings :: %{
           publish_rate: pos_integer(),
@@ -64,6 +65,25 @@ defmodule Jukebox.AudioAnalysis do
   @doc "False when audio-reactive animation is switched off."
   @spec enabled?() :: boolean()
   def enabled?, do: source_kind() != :disabled
+
+  @doc """
+  How long (ms) the analysis may stay silent before it counts as stale: the
+  `:stale_ms` option of the configured source, #{@default_stale_ms} unless set.
+  The native source reports itself stale by this rule, and whatever follows
+  the tempo (`Jukebox.Hardware.Ambience`) uses the same one.
+  """
+  @spec stale_ms() :: pos_integer()
+  def stale_ms do
+    {_module, opts} = source()
+
+    case is_list(opts) && Keyword.get(opts, :stale_ms) do
+      ms when is_integer(ms) and ms > 0 -> ms
+      _unset -> @default_stale_ms
+    end
+  end
+
+  @doc false
+  def default_stale_ms, do: @default_stale_ms
 
   @doc """
   Display settings, with safe defaults for missing or invalid values:

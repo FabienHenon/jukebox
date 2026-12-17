@@ -13,6 +13,13 @@
 //
 // The base palette (pink shell, cream screen, text colours) never changes.
 // Fallback artwork clears the properties so the defaults apply again.
+//
+// The same colours are reported to the server ("artwork_palette": hue in
+// degrees, saturation and lightness in percent, exactly the numbers written
+// into the CSS), so the LED strip can follow the screen without the artwork
+// being sampled a second time. The server only listens to the kiosk on the
+// jukebox itself and only for the artwork currently on screen; without
+// artwork it uses the defaults on its own, so nothing is reported then.
 
 const SAMPLE = 24
 const CACHE_LIMIT = 12
@@ -35,7 +42,10 @@ const rgbToHsl = (r, g, b) => {
   return [h * 60, s, l]
 }
 
-const hsl = (h, s, l) => `hsl(${Math.round(h)} ${Math.round(s * 100)}% ${Math.round(l * 100)}%)`
+// A colour as the three whole numbers both the CSS and the report use.
+const tone = (h, s, l) => [Math.round(h), Math.round(s * 100), Math.round(l * 100)]
+const css = ([h, s, l]) => `hsl(${h} ${s}% ${l}%)`
+const clamp = (value, min, max) => Math.min(Math.max(value, min), max)
 
 const hueDistance = (a, b) => {
   const d = Math.abs(a - b) % 360
@@ -84,12 +94,19 @@ const paletteFor = (img) => {
 
   // Pastel treatment: moderate saturation, high lightness for the plates;
   // a deeper tone of the primary hue for the progress fill.
-  const plate = (c) => hsl(c.h, Math.min(Math.max(c.s, 0.45), 0.7), 0.78)
+  const plate = (c) => tone(c.h, clamp(c.s, 0.45, 0.7), 0.78)
+  const colors = {
+    primary: plate(primary),
+    secondary: plate(secondary),
+    accent: tone(primary.h, clamp(primary.s, 0.5, 0.75), 0.56),
+    accent_soft: tone(primary.h, clamp(primary.s, 0.45, 0.7), 0.7),
+  }
   return {
-    plateA: plate(primary),
-    plateB: plate(secondary),
-    accent: hsl(primary.h, Math.min(Math.max(primary.s, 0.5), 0.75), 0.56),
-    accentSoft: hsl(primary.h, Math.min(Math.max(primary.s, 0.45), 0.7), 0.7),
+    colors,
+    plateA: css(colors.primary),
+    plateB: css(colors.secondary),
+    accent: css(colors.accent),
+    accentSoft: css(colors.accent_soft),
     glowHue: Math.round(primary.h),
     glowSaturation: `${Math.round(primary.s * 100)}%`,
   }
@@ -128,8 +145,15 @@ const ArtworkPalette = {
       apply(null)
       return
     }
+    // Told again on every mount, cached or not: the server may have restarted
+    // or this page reconnected, and a repeated report costs nothing.
+    const report = (palette) => {
+      this.pushEvent("artwork_palette", {key, colors: palette ? palette.colors : null})
+    }
+
     if (cache.has(key)) {
       apply(cache.get(key))
+      report(cache.get(key))
       return
     }
 
@@ -143,6 +167,7 @@ const ArtworkPalette = {
       }
       remember(key, palette)
       apply(palette)
+      report(palette)
     }
 
     if (img.complete && img.naturalWidth > 0) run()

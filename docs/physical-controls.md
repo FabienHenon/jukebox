@@ -483,6 +483,15 @@ needed.
     flash at power-up may come from WLED's own boot preset; Phoenix cannot
     prevent it.
 
+Whether the strip also follows the screen (its colours, the animation style
+and the tempo of the music, through WLED) is a separate, optional setting,
+off by default: [wled-ambience.md](wled-ambience.md). It works with either
+value of `JUKEBOX_STRIP_CONTROL` and never changes it. With it enabled in
+`wled` mode, one thing changes here: a strip that is on in WLED is also
+switched off in WLED when a standby or a shutdown begins (the WLED controller
+has its own 5 V supply and stays powered; only the strip's 24 V supply is
+cut), and switched back on at the wake-up.
+
 Nothing here drives a GPIO with PWM, and neither the amplifier nor a USB
 supply is used to fake a reaction to the music; nor is the X11 brightness
 ever driven at the rhythm of the audio analysis.
@@ -513,7 +522,8 @@ a guess, and it never stops the display or the music.
 | `JUKEBOX_POWER_CLIENT` | `/usr/local/sbin/jukebox-power-controller.py` | the client used for the lights |
 | `JUKEBOX_POWER_STATE_FILE` | `/run/jukebox-power/state.json` | the controller's published state |
 | `JUKEBOX_STRIP_CONTROL` | `power` | `power` or `wled` |
-| `JUKEBOX_WLED_URL` | empty | required for `wled` |
+| `JUKEBOX_WLED_URL` | empty | required for `wled`, and for the strip following the screen |
+| `JUKEBOX_WLED_AMBIENCE_ENABLED` and the other `JUKEBOX_WLED_*` | `false` | the strip following the screen: [wled-ambience.md](wled-ambience.md#8-configuration) |
 
 Only these variables are passed to the hardware code; the rest of the
 environment file, and its secrets, never reach the status or the logs.
@@ -545,6 +555,8 @@ sudo -H -u jukebox /opt/jukebox/bin/jukebox rpc \
   `output_missing`, `output_inactive`, `xrandr_missing`, `timeout`,
   `mismatch`, …), last error. The authority file's path is shown, never its
   content
+- `ambience`: the strip following the screen, when enabled
+  ([wled-ambience.md](wled-ambience.md#10-diagnostics))
 - `recent_error`: the last problem of each part that has one
 
 There is deliberately no HTTP endpoint for this, and none that triggers an
@@ -757,5 +769,7 @@ Treat every line as pending until you have ticked it:
 - [ ] repeated brightness changes cause no audio glitch
 - [ ] disco and strip toggles end to end, confirmed on the display
 - [ ] WLED mode, if used: toggle, standby, wake-up, restore
+- [ ] the strip following the screen, if used: the checklist of
+      [wled-ambience.md](wled-ambience.md#11-tested-and-still-to-test)
 - [ ] CPU and memory of the Pi 2 with everything enabled (`top`, `free -h`),
       including the reading of the output every ten seconds

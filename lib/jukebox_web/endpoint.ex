@@ -11,9 +11,12 @@ defmodule JukeboxWeb.Endpoint do
     same_site: "Lax"
   ]
 
+  # :peer_data tells the kiosk running on the jukebox itself (a loopback
+  # address) from a browser elsewhere on the network: only the former may
+  # report the artwork colours the LED strip follows.
   socket "/live", Phoenix.LiveView.Socket,
-    websocket: [connect_info: [session: @session_options]],
-    longpoll: [connect_info: [session: @session_options]]
+    websocket: [connect_info: [:peer_data, session: @session_options]],
+    longpoll: [connect_info: [:peer_data, session: @session_options]]
 
   # Serve at "/" the static files from "priv/static" directory.
   #

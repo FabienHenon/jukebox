@@ -10,7 +10,9 @@ if Application.compile_env(:jukebox, :simulator, false) do
     (transport and animation style), the simulated audio analyser and the
     physical controls (raw key events through the real dispatcher, with a
     pretend power controller and a pretend X11 display, plus the same status
-    as `Jukebox.Hardware.status/0`).
+    as `Jukebox.Hardware.status/0`), and the LED strip following the screen
+    (`Jukebox.Hardware.Ambience`, sending its real requests to a pretend WLED
+    controller that lists them).
     A scaled live preview of the kiosk is embedded for the three target
     resolutions.
 
@@ -23,6 +25,8 @@ if Application.compile_env(:jukebox, :simulator, false) do
     alias Jukebox.{Animation, AudioAnalysis, Commands, Hardware, Playback}
     alias Jukebox.AudioAnalysis.SimulatedSource
     alias Jukebox.Demo.Catalog
+    alias Jukebox.Hardware.Ambience
+    alias Jukebox.Hardware.Wled.Simulated, as: PretendWled
     alias Jukebox.Inputs.Fake
     alias Jukebox.MetadataSources.Demo
     alias Jukebox.RemoteControls
@@ -46,9 +50,16 @@ if Application.compile_env(:jukebox, :simulator, false) do
       steady: "Clear beat",
       free_tempo: "Free tempo",
       silent: "Silence",
-      down: "Analyser down"
+      down: "Analyser down",
+      ramp: "Tempo ramp",
+      jitter: "Jittery tempo",
+      half_double: "Half / double jumps",
+      low_confidence: "Low confidence"
     ]
-    @audio_tempos [84, 100, 112, 128, 150]
+    @audio_tempos [66, 84, 100, 112, 128, 150, 176]
+    # How often the strip card is read again while the page is open: the
+    # tempo numbers move without any event worth a broadcast.
+    @strip_refresh_ms 1_000
 
     @impl true
     def mount(_params, _session, socket) do
@@ -58,6 +69,7 @@ if Application.compile_env(:jukebox, :simulator, false) do
         Animation.subscribe()
         Hardware.Events.subscribe()
         Hardware.Power.Monitor.subscribe()
+        :timer.send_interval(@strip_refresh_ms, :refresh_strip)
       end
 
       {:ok,
@@ -90,6 +102,7 @@ if Application.compile_env(:jukebox, :simulator, false) do
       do: {:noreply, assign_hardware(socket)}
 
     def handle_info({:power_state, _snapshot}, socket), do: {:noreply, assign_hardware(socket)}
+    def handle_info(:refresh_strip, socket), do: {:noreply, assign_hardware(socket)}
 
     def handle_info(_message, socket), do: {:noreply, socket}
 
@@ -218,6 +231,41 @@ if Application.compile_env(:jukebox, :simulator, false) do
       {:noreply, assign_hardware(socket)}
     end
 
+    # The switches of the strip ambience, as `Jukebox.Hardware.Ambience.set/3`.
+    # The wanted state travels as "to", not "value": for a button the browser
+    # sends the element's own (empty) value under that name.
+    def handle_event("strip_flag", %{"flag" => flag, "to" => to}, socket)
+        when flag in ["enabled", "follow_theme", "follow_tempo"] and to in ["on", "off"] do
+      Ambience.set(String.to_existing_atom(flag), to == "on")
+      {:noreply, assign_hardware(socket)}
+    end
+
+    # The pretend WLED controller: unreachable, slow, restarted, or changed by
+    # hand as someone would in WLED's own interface.
+    def handle_event("wled", %{"action" => action}, socket) do
+      if socket.assigns.pretend_wled do
+        case action do
+          "ok" -> PretendWled.set_mode(:ok)
+          "down" -> PretendWled.set_mode(:down)
+          "slow" -> PretendWled.set_mode(:slow)
+          "restart" -> PretendWled.restart()
+          "manual_off" -> PretendWled.manual(%{"on" => false})
+          "manual_on" -> PretendWled.manual(%{"on" => true})
+          "manual_rainbow" -> PretendWled.manual(%{"fx" => 9})
+          "manual_bpm" -> PretendWled.manual(%{"fx" => 68})
+          "firmware_full" -> PretendWled.set_reserved([])
+          "firmware_no_chase" -> PretendWled.set_reserved([54])
+          "clear_log" -> PretendWled.clear_log()
+          _other -> :ignored
+        end
+
+        # A firmware is only looked at again when asked.
+        if action in ["firmware_full", "firmware_no_chase"], do: Ambience.refresh()
+      end
+
+      {:noreply, assign_hardware(socket)}
+    end
+
     def handle_event("audio_profile", %{"profile" => profile}, socket) do
       case Enum.find(SimulatedSource.profiles(), &(Atom.to_string(&1) == profile)) do
         nil -> :ignored
@@ -251,6 +299,7 @@ if Application.compile_env(:jukebox, :simulator, false) do
       RemoteControls.Demo.clear()
       Animation.set(Animation.default_style())
       SimulatedSource.reset()
+      reset_strip(socket.assigns.pretend_wled)
       {:noreply, socket |> assign(commands: []) |> assign_audio() |> assign_hardware()}
     end
 
@@ -269,9 +318,52 @@ if Application.compile_env(:jukebox, :simulator, false) do
 
       assign(socket,
         hardware: status,
-        hardware_simulated_power?: status.config.power.source == :simulated
+        hardware_simulated_power?: status.config.power.source == :simulated,
+        pretend_wled: pretend_wled()
       )
     end
+
+    # The pretend WLED controller's own view (its state and the requests it
+    # received), or nil when the real network is in use.
+    defp pretend_wled do
+      if GenServer.whereis(PretendWled), do: PretendWled.snapshot()
+    catch
+      :exit, _reason -> nil
+    end
+
+    defp reset_strip(nil), do: :ok
+
+    defp reset_strip(_pretend_wled) do
+      PretendWled.reset()
+      for flag <- [:enabled, :follow_theme, :follow_tempo], do: Ambience.set(flag, true)
+      Ambience.refresh()
+    catch
+      :exit, _reason -> :ok
+    end
+
+    defp strip_running?(%{sync: _sync, flags: _flags}), do: true
+    defp strip_running?(_disabled_or_down), do: false
+
+    defp flag_on?(flags, "enabled"), do: flags.enabled?
+    defp flag_on?(flags, "follow_theme"), do: flags.follow_theme?
+    defp flag_on?(flags, "follow_tempo"), do: flags.follow_tempo?
+
+    defp number(nil), do: "—"
+    defp number(value) when is_float(value), do: :erlang.float_to_binary(value, decimals: 1)
+    defp number(value), do: to_string(value)
+
+    defp hundredths(nil), do: "—"
+    defp hundredths(value), do: :erlang.float_to_binary(value * 1.0, decimals: 2)
+
+    defp seconds_ago(nil), do: "never"
+    defp seconds_ago(ms), do: "#{number(ms / 1000)} s ago"
+
+    defp request_outcome(:ok), do: "acknowledged"
+    defp request_outcome({:skipped, reason}), do: "not sent (#{inspect(reason)})"
+    defp request_outcome({:error, reason}), do: "failed (#{inspect(reason)})"
+
+    defp request_body(nil), do: "read-only"
+    defp request_body(payload), do: Jason.encode!(payload)
 
     defp connection_state(state) when is_atom(state), do: Atom.to_string(state)
     defp connection_state({state, detail}), do: "#{state} (#{inspect(detail)})"
@@ -670,6 +762,214 @@ if Application.compile_env(:jukebox, :simulator, false) do
               </table>
             </section>
 
+            <section id="strip-card" class="sim-card">
+              <h2 class="sim-card__title">LED strip (WLED)</h2>
+              <%= if strip_running?(@hardware.ambience) do %>
+                <p class="sim-hint">
+                  Screen colours + animation style + tempo → Jukebox.Hardware.Ambience → one
+                  request at a time. The speed of an effect follows the tempo of the music; nothing
+                  here is synchronised to its beats.
+                </p>
+                <div id="strip-flags" class="sim-row">
+                  <button
+                    :for={
+                      {flag, label} <- [
+                        {"enabled", "Ambience"},
+                        {"follow_theme", "Follow colours and style"},
+                        {"follow_tempo", "Follow tempo"}
+                      ]
+                    }
+                    id={"strip-flag-#{flag}"}
+                    class={[
+                      "sim-btn sim-btn--small",
+                      flag_on?(@hardware.ambience.flags, flag) && "is-active"
+                    ]}
+                    phx-click="strip_flag"
+                    phx-value-flag={flag}
+                    phx-value-to={if(flag_on?(@hardware.ambience.flags, flag), do: "off", else: "on")}
+                  >
+                    {label}: {if(flag_on?(@hardware.ambience.flags, flag), do: "on", else: "off")}
+                  </button>
+                </div>
+                <table id="strip-status" class="sim-table">
+                  <tbody>
+                    <tr>
+                      <th>synchronisation</th>
+                      <td id="strip-sync">
+                        {@hardware.ambience.sync}
+                        <span :if={@hardware.ambience.retry_in_ms}>
+                          · next try in {number(@hardware.ambience.retry_in_ms / 1000)} s
+                        </span>
+                      </td>
+                    </tr>
+                    <tr>
+                      <th>strip lit</th>
+                      <td id="strip-power">
+                        {@hardware.ambience.power.state} ({inspect(@hardware.ambience.power.reason)})
+                        · on/off by {@hardware.ambience.control}
+                      </td>
+                    </tr>
+                    <tr>
+                      <th>palette</th>
+                      <td id="strip-palette">
+                        <span>{@hardware.ambience.palette.source}</span>
+                        <span
+                          :for={{name, hex} <- @hardware.ambience.palette.colors}
+                          class={[
+                            "sim-swatch",
+                            hex in @hardware.ambience.palette.strip && "sim-swatch--sent"
+                          ]}
+                          title={name}
+                        >
+                          <i style={"background:#{hex}"}></i>{hex}
+                        </span>
+                      </td>
+                    </tr>
+                    <tr>
+                      <th>style → effect</th>
+                      <td id="strip-effect">
+                        {@hardware.ambience.mode} → {@hardware.ambience.effect.name} (fx {@hardware.ambience.effect.fx}, pal {@hardware.ambience.effect.pal})
+                        <span :if={@hardware.ambience.effect.note}>
+                          · {@hardware.ambience.effect.note}
+                        </span>
+                        <span :if={@hardware.ambience.effect.manual_fx}>
+                          · effect {@hardware.ambience.effect.manual_fx} chosen by hand in WLED
+                        </span>
+                      </td>
+                    </tr>
+                    <tr>
+                      <th>segment</th>
+                      <td id="strip-segment">
+                        {@hardware.ambience.segment.id} ({@hardware.ambience.segment.status})
+                      </td>
+                    </tr>
+                    <tr>
+                      <th>tempo</th>
+                      <td id="strip-tempo">
+                        <strong>{@hardware.ambience.tempo.status}</strong>
+                        · source {@hardware.ambience.tempo.source} · raw {number(
+                          @hardware.ambience.tempo.raw_bpm
+                        )} BPM
+                        · filtered {number(@hardware.ambience.tempo.filtered_bpm)} BPM
+                        · confidence {hundredths(@hardware.ambience.tempo.confidence)} (needs {hundredths(
+                          @hardware.ambience.tempo.threshold
+                        )})
+                        · last accepted {seconds_ago(@hardware.ambience.tempo.accepted_age_ms)}
+                        <span :if={@hardware.ambience.tempo.frames_stale?}>· analysis stale</span>
+                      </td>
+                    </tr>
+                    <tr>
+                      <th>speed (sx)</th>
+                      <td id="strip-speed">
+                        wanted {number(@hardware.ambience.tempo.target_sx)} · on the controller {number(
+                          @hardware.ambience.tempo.applied_sx
+                        )}
+                      </td>
+                    </tr>
+                    <tr>
+                      <th>controller</th>
+                      <td id="strip-device">
+                        <%= if @hardware.ambience.device do %>
+                          {@hardware.ambience.device.name} · WLED {@hardware.ambience.device.version} · {@hardware.ambience.device.leds} LEDs
+                        <% else %>
+                          not seen yet
+                        <% end %>
+                        <span :if={@hardware.ambience.observed.on == false}>· reports off</span>
+                      </td>
+                    </tr>
+                    <tr>
+                      <th>last request</th>
+                      <td id="strip-last">
+                        <%= if @hardware.ambience.last_sent do %>
+                          {@hardware.ambience.last_sent.kind} sent {seconds_ago(
+                            @hardware.ambience.last_sent.age_ms
+                          )}
+                        <% else %>
+                          none
+                        <% end %>
+                        <span :if={@hardware.ambience.last_ack}>
+                          · acknowledged {seconds_ago(@hardware.ambience.last_ack.age_ms)}
+                        </span>
+                        <span :if={@hardware.ambience.last_error}>
+                          · last error {inspect(@hardware.ambience.last_error.reason)} {seconds_ago(
+                            @hardware.ambience.last_error.age_ms
+                          )}
+                        </span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+                <%= if @pretend_wled do %>
+                  <p class="sim-hint">Pretend WLED controller</p>
+                  <div id="wled-modes" class="sim-row">
+                    <button
+                      :for={
+                        {action, label, mode} <- [
+                          {"ok", "Reachable", :ok},
+                          {"down", "Unreachable", :down},
+                          {"slow", "Too slow", :slow}
+                        ]
+                      }
+                      id={"wled-#{action}"}
+                      class={["sim-btn sim-btn--small", @pretend_wled.mode == mode && "is-active"]}
+                      phx-click="wled"
+                      phx-value-action={action}
+                    >
+                      {label}
+                    </button>
+                    <button
+                      id="wled-restart"
+                      class="sim-btn sim-btn--small"
+                      phx-click="wled"
+                      phx-value-action="restart"
+                    >
+                      Restart it
+                    </button>
+                  </div>
+                  <div id="wled-manual" class="sim-row">
+                    <button
+                      :for={
+                        {action, label} <- [
+                          {"manual_off", "Off, by hand"},
+                          {"manual_on", "On, by hand"},
+                          {"manual_rainbow", "Rainbow, by hand"},
+                          {"manual_bpm", "Bpm, by hand"},
+                          {"firmware_no_chase", "Firmware without Chase 3"},
+                          {"firmware_full", "Full firmware"}
+                        ]
+                      }
+                      id={"wled-#{action}"}
+                      class="sim-btn sim-btn--small"
+                      phx-click="wled"
+                      phx-value-action={action}
+                    >
+                      {label}
+                    </button>
+                  </div>
+                  <p class="sim-hint">
+                    A change made by hand is noticed at the next look at the controller (every
+                    30 s), never by polling faster.
+                  </p>
+                <% end %>
+                <p class="sim-hint">Requests, newest first</p>
+                <ul id="strip-requests" class="sim-log sim-log--requests">
+                  <li :for={request <- @hardware.ambience.requests}>
+                    <code>{request.kind}</code>
+                    <span class="sim-log__body">{request_body(request.payload)}</span>
+                    <span>{request_outcome(request.outcome)} · {seconds_ago(request.age_ms)}</span>
+                  </li>
+                  <li :if={@hardware.ambience.requests == []} class="sim-log__empty">
+                    Nothing sent yet.
+                  </li>
+                </ul>
+              <% else %>
+                <p id="strip-off" class="sim-hint">
+                  The strip does not follow the screen: JUKEBOX_WLED_AMBIENCE_ENABLED is not true
+                  (or its settings are wrong: {inspect(@hardware.config.ambience.errors)}).
+                </p>
+              <% end %>
+            </section>
+
             <section id="audio-card" class="sim-card">
               <h2 class="sim-card__title">Audio analysis</h2>
               <%= if @audio_simulated do %>
@@ -705,7 +1005,9 @@ if Application.compile_env(:jukebox, :simulator, false) do
                 <p class="sim-hint">
                   Free tempo: beats below the confidence threshold, so the fixed tempo drives the
                   lights. Analyser down: no frames at all, so the display returns to its ordinary
-                  animation.
+                  animation. The last four are for the LED strip card: a tempo that drifts, wobbles,
+                  jumps to its half and its double, or comes without confidence. Pause, stop and
+                  another track are the Playback and Track cards.
                 </p>
               <% else %>
                 <p id="audio-source" class="sim-hint">

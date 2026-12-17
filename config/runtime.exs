@@ -194,5 +194,6 @@ if config_env() == :prod do
   config :jukebox, Jukebox.Hardware,
     env: hardware_env,
     power: :controller,
-    allow_simulated: false
+    allow_simulated: false,
+    wled: :network
 end

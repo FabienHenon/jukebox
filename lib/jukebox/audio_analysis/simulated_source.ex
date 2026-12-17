@@ -18,6 +18,19 @@ defmodule Jukebox.AudioAnalysis.SimulatedSource do
     * `:silent` - the analyser is running on silence
     * `:down` - no frames at all, as when the analyser is not running
 
+  and the ones whatever follows the *tempo* has to cope with (the LED strip,
+  `Jukebox.Hardware.Ambience`):
+
+    * `:ramp` - the tempo drifts a quarter up and down around the chosen one,
+      once a minute
+    * `:jitter` - a steady beat whose reported tempo wobbles by a few percent
+      from frame to frame
+    * `:half_double` - a tracker that loses its footing: every twelve seconds
+      it reports half the tempo for a moment (a blip to be ignored), then
+      double the tempo for four seconds (long enough to be believed)
+    * `:low_confidence` - a tempo is reported, but with a confidence below any
+      sensible threshold
+
   Like the real analyser, which only receives sound while Shairport Sync is
   playing, the source publishes only while playback is running (see the
   `:playback` option). `tick_ms: nil` disables the timer so tests can step
@@ -32,11 +45,28 @@ defmodule Jukebox.AudioAnalysis.SimulatedSource do
   alias Jukebox.AudioAnalysis.Frame
   alias Jukebox.Playback
 
-  @profiles [:steady, :free_tempo, :silent, :down]
+  @profiles [
+    :steady,
+    :free_tempo,
+    :silent,
+    :down,
+    :ramp,
+    :jitter,
+    :half_double,
+    :low_confidence
+  ]
   @default_bpm 112
   @bpm_range 40..240
 
-  @type profile :: :steady | :free_tempo | :silent | :down
+  @type profile ::
+          :steady
+          | :free_tempo
+          | :silent
+          | :down
+          | :ramp
+          | :jitter
+          | :half_double
+          | :low_confidence
 
   @impl Jukebox.AudioAnalysis.Source
   def child_spec(opts) do
@@ -113,30 +143,41 @@ defmodule Jukebox.AudioAnalysis.SimulatedSource do
   end
 
   defp simulate(:steady, t, frame_ms, period, bpm) do
-    beat = floor(t / period)
-    phase = t / period - beat
-    # The first beat of every bar hits harder.
-    accent = if rem(beat, 4) == 0, do: 1.0, else: 0.78
-    kick = accent * :math.exp(-6 * phase)
-    # The width of one frame, as a fraction of a beat.
-    window = frame_ms / period
+    music(t, frame_ms, t / period, period, bpm * 1.0, unit(0.82 + 0.1 * wave(t, 6100)))
+  end
 
-    onset =
+  # The tempo swings a quarter around the chosen one, slowly. The beats follow
+  # it: their position is the tempo summed over time, in closed form.
+  defp simulate(:ramp, t, frame_ms, period, bpm) do
+    swing = 0.25
+    cycle = 60_000
+    reported = bpm * (1 + swing * wave(t, cycle))
+    drift = swing * cycle / (2 * :math.pi()) * (1 - :math.cos(2 * :math.pi() * t / cycle))
+    position = (t + drift) / period
+    music(t, frame_ms, position, 60_000 / reported, reported, unit(0.8 + 0.08 * wave(t, 6100)))
+  end
+
+  # The beat is steady; the number the tracker reports for it is not.
+  defp simulate(:jitter, t, frame_ms, period, bpm) do
+    wobble = 0.03 * wave(t, 370) + 0.02 * wave(t, 130)
+    music(t, frame_ms, t / period, period, bpm * (1 + wobble), unit(0.74 + 0.1 * wave(t, 2900)))
+  end
+
+  defp simulate(:half_double, t, frame_ms, period, bpm) do
+    within = t - 12_000 * floor(t / 12_000)
+
+    reported =
       cond do
-        phase < window -> 0.9 * accent
-        rem(beat, 2) == 1 and within?(phase, 0.5, window) -> 0.42
-        rem(beat * 7 + 3, 11) < 2 and within?(phase, 0.75, window) -> 0.6
-        true -> 0.0
+        within >= 5_000 and within < 5_400 -> bpm / 2
+        within >= 8_000 -> bpm * 2.0
+        true -> bpm * 1.0
       end
 
-    %Frame{
-      level: unit(0.44 + 0.14 * wave(t, 9000) + 0.07 * wave(t + 600, 2300) + 0.3 * kick),
-      bass: unit(0.06 + 0.92 * kick),
-      onset: onset,
-      beat_id: beat + 1,
-      bpm: bpm * 1.0,
-      confidence: unit(0.82 + 0.1 * wave(t, 6100))
-    }
+    music(t, frame_ms, t / period, period, reported, unit(0.8 + 0.08 * wave(t, 6100)))
+  end
+
+  defp simulate(:low_confidence, t, frame_ms, period, bpm) do
+    music(t, frame_ms, t / period, period, bpm * 1.0, unit(0.24 + 0.08 * wave(t, 4100)))
   end
 
   # Beats land on a clock that speeds up and slows down, as a beat tracker
@@ -156,6 +197,36 @@ defmodule Jukebox.AudioAnalysis.SimulatedSource do
       beat_id: max(beat, 0) + 1,
       bpm: nil,
       confidence: unit(0.18 + 0.08 * wave(t, 4100))
+    }
+  end
+
+  # Music with a beat: `position` is how many beats have gone by (a float),
+  # `period` the length of the current one, `reported` the tempo the tracker
+  # claims (left out when it is outside what a frame may carry).
+  defp music(t, frame_ms, position, period, reported, confidence) do
+    beat = floor(position)
+    phase = position - beat
+    # The first beat of every bar hits harder.
+    accent = if rem(beat, 4) == 0, do: 1.0, else: 0.78
+    kick = accent * :math.exp(-6 * phase)
+    # The width of one frame, as a fraction of a beat.
+    window = frame_ms / period
+
+    onset =
+      cond do
+        phase < window -> 0.9 * accent
+        rem(beat, 2) == 1 and within?(phase, 0.5, window) -> 0.42
+        rem(beat * 7 + 3, 11) < 2 and within?(phase, 0.75, window) -> 0.6
+        true -> 0.0
+      end
+
+    %Frame{
+      level: unit(0.44 + 0.14 * wave(t, 9000) + 0.07 * wave(t + 600, 2300) + 0.3 * kick),
+      bass: unit(0.06 + 0.92 * kick),
+      onset: onset,
+      beat_id: beat + 1,
+      bpm: if(reported >= 30 and reported <= 300, do: reported),
+      confidence: confidence
     }
   end
 

@@ -497,4 +497,141 @@ defmodule Jukebox.Hardware.LightsTest do
       assert_receive {:report, :toggle_disco, {:ok, {:light, :disco, true}}}
     end
   end
+
+  describe "strip through WLED, with the strip following the screen" do
+    defp start_following(power, wled_state, opts \\ []) do
+      {wled, req_options} = start_wled(wled_state)
+
+      lights =
+        start_lights(
+          power,
+          [strip: @wled_strip, wled_req_options: req_options, clear_wled_on_standby: true] ++ opts
+        )
+
+      eventually(fn -> Lights.status(lights).strip.confirmed == wled_state.on end)
+      wled_set(wled, requests: [])
+      {wled, lights}
+    end
+
+    defp posts(wled), do: for({"POST", _path, body} <- wled_requests(wled), do: body)
+
+    test "a standby switches a lit strip off in WLED too, and the wake-up brings it back", %{
+      power: power
+    } do
+      # On since before the application started: the button was never pressed.
+      {wled, lights} = start_following(power, %{on: true})
+
+      set_mode(power, :standby)
+      eventually(fn -> posts(wled) == [%{"on" => false, "v" => true}] end)
+      assert %{strip: %{requested: true, confirmed: nil}} = Lights.status(lights)
+
+      set_mode(power, :awake)
+      eventually(fn -> match?(%{strip: %{confirmed: true}}, Lights.status(lights)) end)
+      assert posts(wled) == [%{"on" => false, "v" => true}, %{"on" => true, "v" => true}]
+
+      # Neither is a press, and neither touches the supply's own toggle.
+      refute_receive {:report, _command, _result}, 50
+      refute ["strip", "toggle"] in Simulated.commands(power.power)
+    end
+
+    test "a shutdown does the same, once", %{power: power} do
+      {wled, _lights} = start_following(power, %{on: true})
+
+      set_mode(power, :shutting_down)
+      eventually(fn -> posts(wled) != [] end)
+      refresh(power)
+      refresh(power)
+      Process.sleep(50)
+      assert posts(wled) == [%{"on" => false, "v" => true}]
+    end
+
+    test "a strip that was off is left off, at standby and at wake-up", %{power: power} do
+      {wled, lights} = start_following(power, %{on: false})
+
+      set_mode(power, :standby)
+      set_mode(power, :awake)
+      eventually(fn -> match?(%{strip: %{confirmed: false}}, Lights.status(lights)) end)
+      assert posts(wled) == []
+    end
+
+    test "the state chosen with the button is the one that comes back", %{power: power} do
+      {wled, lights} = start_following(power, %{on: true})
+
+      assert Lights.toggle(lights, :strip) == {:ok, :accepted}
+      assert_receive {:report, :toggle_strip, {:ok, {:light, :strip, false}}}
+      wled_set(wled, requests: [])
+
+      set_mode(power, :standby)
+      set_mode(power, :awake)
+      eventually(fn -> match?(%{strip: %{confirmed: false}}, Lights.status(lights)) end)
+      assert posts(wled) == []
+    end
+
+    test "a WLED that does not answer at standby is only noted", %{power: power} do
+      {wled, lights} = start_following(power, %{on: true})
+      wled_set(wled, mode: :down)
+
+      set_mode(power, :standby)
+      eventually(fn -> posts(wled) != [] end)
+      Process.sleep(50)
+
+      # One attempt, no retry, and the strip button's process carries on.
+      assert posts(wled) == [%{"on" => false, "v" => true}]
+      assert %{strip: %{backend: :wled}} = Lights.status(lights)
+      assert Process.alive?(lights)
+      assert Simulated.commands(power.power) == []
+    end
+
+    test "an unreadable power controller is not a standby", %{power: power} do
+      {wled, _lights} = start_following(power, %{on: true})
+
+      capture_log(fn ->
+        Simulated.set_available(power.power, false)
+        refresh(power)
+        Process.sleep(50)
+      end)
+
+      assert posts(wled) == []
+    end
+
+    test "without the option a standby sends nothing to WLED, as before", %{power: power} do
+      {wled, req_options} = start_wled(%{on: true})
+      lights = start_lights(power, strip: @wled_strip, wled_req_options: req_options)
+      eventually(fn -> Lights.status(lights).strip.confirmed == true end)
+      wled_set(wled, requests: [])
+
+      set_mode(power, :standby)
+      Process.sleep(50)
+      assert wled_requests(wled) == []
+    end
+
+    test "its WLED calls wait their turn in the queue it was given", %{power: power} do
+      test = self()
+
+      lane =
+        start_supervised!(
+          {Jukebox.Hardware.Lane,
+           name: :"lights_lane_#{System.unique_integer([:positive])}", max_queue: 6}
+        )
+
+      {wled, lights} = start_following(power, %{on: true}, wled_lane: lane)
+
+      Jukebox.Hardware.Lane.submit(lane, fn ->
+        send(test, {:holding, self()})
+
+        receive do
+          :release -> :ok
+        end
+      end)
+
+      assert_receive {:holding, holder}
+      assert Lights.toggle(lights, :strip) == {:ok, :accepted}
+      Process.sleep(80)
+      assert wled_requests(wled) == []
+
+      send(holder, :release)
+      assert_receive {:report, :toggle_strip, {:ok, {:light, :strip, false}}}
+      assert posts(wled) == [%{"on" => false, "v" => true}]
+    end
+  end
 end

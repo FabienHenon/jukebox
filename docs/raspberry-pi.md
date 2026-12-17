@@ -145,6 +145,7 @@ sudo chmod 600 /etc/jukebox/jukebox.env
 | `AUDIO_VISUAL_DELAY_MS` | `120` | how long the browser holds a frame before showing it, 0 to 1000 (the env template sets 0; see "Calibrating" in the audio guide) |
 | `AUDIO_BEAT_CONFIDENCE_THRESHOLD` | `0.45` | beat-tracking confidence, 0 to 1, below which the fixed tempo drives the lights |
 | `JUKEBOX_BUTTONS_*`, `JUKEBOX_BUTTON_*`, `JUKEBOX_BRIGHTNESS_*`, `JUKEBOX_XRANDR_OUTPUT`, `JUKEBOX_X11_*`, `JUKEBOX_POWER_*`, `JUKEBOX_STRIP_CONTROL`, `JUKEBOX_WLED_URL` | buttons off | buttons, monitor brightness and lights: see [physical-controls.md](physical-controls.md#7-environment-reference) |
+| `JUKEBOX_WLED_AMBIENCE_ENABLED`, `JUKEBOX_WLED_FOLLOW_*`, `JUKEBOX_WLED_SEGMENT_ID`, `JUKEBOX_WLED_*_MS`, `JUKEBOX_WLED_TEMPO_*` | off | the LED strip following the screen's colours, animation style and the tempo, through WLED: see [wled-ambience.md](wled-ambience.md#8-configuration) |
 
 Invalid local values (a non-numeric port, an unknown adapter name) fail fast
 at boot with a readable message. Unreachable services do not. The variables of
@@ -240,6 +241,14 @@ and it is off by default. Set it up only once everything above works, with
 [audio-reactive-setup.md](audio-reactive-setup.md); that guide also gives the
 one command that returns Shairport Sync to direct DAC output.
 
+## LED strip following the screen (optional)
+
+The strip can take the colours of the screen, an effect per animation style
+and a speed that follows the tempo, through its WLED controller on the home
+network. It is off by default and needs the controller to be put on the home
+Wi-Fi by hand first: [wled-ambience.md](wled-ambience.md), which also gives
+the staged way to switch it on and the one line that switches it off again.
+
 ## 8. Troubleshooting
 
 | Symptom | Where to look |
@@ -249,6 +258,7 @@ one command that returns Shairport Sync to direct DAC output.
 | "Reconnecting…" on the screen | broker down or `JUKEBOX_MQTT_HOST/PORT` wrong; `journalctl -u jukebox` shows the backoff |
 | Buttons show "Control unavailable" | `enable_remote` not set, `JUKEBOX_REMOTE_CONTROL_ENABLED=false`, or the sender does not support DACP |
 | A physical button does nothing, or "Brightness unavailable", "… not confirmed" | [physical-controls.md, Diagnostics](physical-controls.md#8-diagnostics) |
+| The strip does not follow the screen | [wled-ambience.md, Diagnostics](wled-ambience.md#10-diagnostics) |
 | Artwork missing | sender did not send cover art, or the image exceeded 2 MB / was not JPEG/PNG (logged as a warning) |
 | Browser shows a Chromium error page | Phoenix not up yet; the launcher retries, or check `systemctl status jukebox` |
 
@@ -270,4 +280,7 @@ Raspberry Pi with real hardware:
 - the audio-reactive animation beyond the application itself: the ALSA tap,
   the native analyser on ARMv7 and the timing of the lights against the sound
   (see the checklist in [audio-reactive-setup.md](audio-reactive-setup.md));
+- the LED strip following the screen: nothing of it has run against the real
+  WLED controller (see the checklist in
+  [wled-ambience.md](wled-ambience.md#11-tested-and-still-to-test));
 - the Power button, standby and clean shutdown.

@@ -2,8 +2,8 @@ defmodule Jukebox.Hardware.Config do
   @moduledoc """
   Parses the physical-controls environment (the `JUKEBOX_BUTTON*`,
   `JUKEBOX_BRIGHTNESS_*`, `JUKEBOX_XRANDR_OUTPUT`, `JUKEBOX_X11_*`, `JUKEBOX_POWER_*`,
-  `JUKEBOX_STRIP_CONTROL` and `JUKEBOX_WLED_URL` variables, see
-  `docs/physical-controls.md`).
+  `JUKEBOX_STRIP_CONTROL` and `JUKEBOX_WLED_*` variables, see
+  `docs/physical-controls.md` and `docs/wled-ambience.md`).
 
   This is optional hardware: nothing here ever raises. A value that cannot be
   used switches off the subsystem it belongs to (and only that one) with a
@@ -41,10 +41,36 @@ defmodule Jukebox.Hardware.Config do
     "JUKEBOX_BRIGHTNESS_TIMEOUT_MS" => "3000",
     "JUKEBOX_POWER_CLIENT" => "/usr/local/sbin/jukebox-power-controller.py",
     "JUKEBOX_POWER_STATE_FILE" => "/run/jukebox-power/state.json",
-    "JUKEBOX_STRIP_CONTROL" => "power"
+    "JUKEBOX_STRIP_CONTROL" => "power",
+    "JUKEBOX_WLED_AMBIENCE_ENABLED" => "false",
+    "JUKEBOX_WLED_FOLLOW_THEME" => "true",
+    "JUKEBOX_WLED_FOLLOW_TEMPO" => "true",
+    "JUKEBOX_WLED_SEGMENT_ID" => "0",
+    "JUKEBOX_WLED_TRANSITION_MS" => "1500",
+    "JUKEBOX_WLED_DEBOUNCE_MS" => "250",
+    "JUKEBOX_WLED_TIMEOUT_MS" => "1500",
+    "JUKEBOX_WLED_TEMPO_UPDATE_INTERVAL_MS" => "500",
+    "JUKEBOX_WLED_TEMPO_SMOOTHING_MS" => "2000",
+    "JUKEBOX_WLED_TEMPO_HOLD_MS" => "2000",
+    "JUKEBOX_WLED_TEMPO_FALLBACK_MS" => "3000",
+    "JUKEBOX_WLED_TEMPO_MIN_SX_DELTA" => "3"
   }
 
-  defstruct buttons: nil, brightness: nil, power: nil, strip: nil
+  # The numeric settings of the strip's colour, mode and tempo following:
+  # {key, variable, lowest, highest}.
+  @ambience_numbers [
+    {:segment_id, "JUKEBOX_WLED_SEGMENT_ID", 0, 31},
+    {:transition_ms, "JUKEBOX_WLED_TRANSITION_MS", 0, 10_000},
+    {:debounce_ms, "JUKEBOX_WLED_DEBOUNCE_MS", 0, 5_000},
+    {:timeout_ms, "JUKEBOX_WLED_TIMEOUT_MS", 200, 5_000},
+    {:tempo_interval_ms, "JUKEBOX_WLED_TEMPO_UPDATE_INTERVAL_MS", 500, 10_000},
+    {:tempo_smoothing_ms, "JUKEBOX_WLED_TEMPO_SMOOTHING_MS", 1, 60_000},
+    {:tempo_hold_ms, "JUKEBOX_WLED_TEMPO_HOLD_MS", 0, 60_000},
+    {:tempo_fallback_ms, "JUKEBOX_WLED_TEMPO_FALLBACK_MS", 1, 60_000},
+    {:tempo_min_sx_delta, "JUKEBOX_WLED_TEMPO_MIN_SX_DELTA", 1, 255}
+  ]
+
+  defstruct buttons: nil, brightness: nil, power: nil, strip: nil, ambience: nil
 
   @type action ::
           :previous
@@ -105,16 +131,51 @@ defmodule Jukebox.Hardware.Config do
           errors: [String.t()]
         }
 
+  @typedoc """
+  The strip following the screen's colours, the animation style and the tempo
+  of the music through WLED (`Jukebox.Hardware.Ambience`). `:disabled` unless
+  `JUKEBOX_WLED_AMBIENCE_ENABLED=true`; when it is disabled the other fields
+  hold the defaults and were not checked.
+  """
+  @type ambience :: %{
+          status: status(),
+          wled_url: String.t() | nil,
+          control: :power | :wled | nil,
+          follow_theme: boolean(),
+          follow_tempo: boolean(),
+          segment_id: non_neg_integer() | nil,
+          transition_ms: non_neg_integer() | nil,
+          debounce_ms: non_neg_integer() | nil,
+          timeout_ms: pos_integer() | nil,
+          tempo_interval_ms: pos_integer() | nil,
+          tempo_smoothing_ms: pos_integer() | nil,
+          tempo_hold_ms: non_neg_integer() | nil,
+          tempo_fallback_ms: pos_integer() | nil,
+          tempo_min_sx_delta: pos_integer() | nil,
+          errors: [String.t()]
+        }
+
   @type t :: %__MODULE__{
           buttons: buttons(),
           brightness: brightness(),
           power: power(),
-          strip: strip()
+          strip: strip(),
+          ambience: ambience()
         }
 
   @doc "The eight button actions, in the order of the specification."
   @spec actions() :: [action()]
   def actions, do: @actions
+
+  @doc "Every environment variable of the strip following the screen (`JUKEBOX_WLED_URL` aside)."
+  @spec ambience_variables() :: [String.t()]
+  def ambience_variables do
+    [
+      "JUKEBOX_WLED_AMBIENCE_ENABLED",
+      "JUKEBOX_WLED_FOLLOW_THEME",
+      "JUKEBOX_WLED_FOLLOW_TEMPO"
+    ] ++ Enum.map(@ambience_numbers, fn {_key, name, _min, _max} -> name end)
+  end
 
   @doc "Name of the variable that maps `action` to a key code."
   @spec button_variable(action()) :: String.t()
@@ -146,11 +207,14 @@ defmodule Jukebox.Hardware.Config do
   """
   @spec from_env(%{optional(String.t()) => String.t()}, keyword()) :: t()
   def from_env(env, opts \\ []) when is_map(env) do
+    strip = strip(env)
+
     %__MODULE__{
       buttons: buttons(env, Keyword.get(opts, :allow_simulated, false)),
       brightness: brightness(env, Keyword.get(opts, :allow_simulated, false)),
       power: power(env, Keyword.get(opts, :power, :controller)),
-      strip: strip(env)
+      strip: strip,
+      ambience: ambience(env, strip)
     }
   end
 
@@ -170,7 +234,8 @@ defmodule Jukebox.Hardware.Config do
         |> Map.put(:mapping, Map.new(@actions, &{&1, Map.get(by_action, &1)})),
       brightness: describe_brightness(config.brightness),
       power: config.power,
-      strip: %{config.strip | wled_url: sanitise_url(config.strip.wled_url)}
+      strip: %{config.strip | wled_url: sanitise_url(config.strip.wled_url)},
+      ambience: %{config.ambience | wled_url: sanitise_url(config.ambience.wled_url)}
     }
   end
 
@@ -187,7 +252,8 @@ defmodule Jukebox.Hardware.Config do
           buttons: config.buttons,
           brightness: config.brightness,
           power: config.power,
-          strip: config.strip
+          strip: config.strip,
+          ambience: config.ambience
         ],
         error <- section.errors,
         do: "#{name}: #{error}"
@@ -567,6 +633,14 @@ defmodule Jukebox.Hardware.Config do
           {:ok, url} ->
             %{status: :enabled, control: :wled, wled_url: url, errors: []}
 
+          {:error, :missing} ->
+            %{
+              status: :error,
+              control: :wled,
+              wled_url: nil,
+              errors: ["JUKEBOX_STRIP_CONTROL=wled needs JUKEBOX_WLED_URL"]
+            }
+
           {:error, message} ->
             # Deliberately not a fallback to "power": the strip button stays
             # without effect until the address is fixed.
@@ -583,7 +657,7 @@ defmodule Jukebox.Hardware.Config do
     end
   end
 
-  defp wled_url(""), do: {:error, "JUKEBOX_STRIP_CONTROL=wled needs JUKEBOX_WLED_URL"}
+  defp wled_url(""), do: {:error, :missing}
 
   defp wled_url(raw) do
     case URI.new(raw) do
@@ -597,6 +671,69 @@ defmodule Jukebox.Hardware.Config do
          "JUKEBOX_WLED_URL must look like http://192.168.1.50 (the address of the WLED controller, " <>
            "without a path)"}
     end
+  end
+
+  # -- ambience (colours, mode and tempo of the strip through WLED) ------------
+
+  defp ambience(env, strip) do
+    base = %{
+      status: :disabled,
+      wled_url: nil,
+      control: strip.control,
+      follow_theme: true,
+      follow_tempo: true,
+      errors: []
+    }
+
+    base =
+      Enum.reduce(@ambience_numbers, base, fn {key, name, _min, _max}, base ->
+        Map.put(base, key, String.to_integer(Map.fetch!(@defaults, name)))
+      end)
+
+    case boolean(env, "JUKEBOX_WLED_AMBIENCE_ENABLED") do
+      {:ok, false} -> base
+      {:error, message} -> %{base | status: :error, errors: [message]}
+      {:ok, true} -> ambience(env, strip, base)
+    end
+  end
+
+  defp ambience(env, strip, base) do
+    {url, url_errors} =
+      case wled_url(value(env, "JUKEBOX_WLED_URL")) do
+        {:ok, url} -> {url, []}
+        {:error, :missing} -> {nil, ["JUKEBOX_WLED_AMBIENCE_ENABLED=true needs JUKEBOX_WLED_URL"]}
+        {:error, message} -> {nil, [message]}
+      end
+
+    # Who switches the strip on and off decides what may be sent and when; with
+    # that setting wrong nothing is sent at all.
+    strip_errors =
+      if strip.control in [:power, :wled],
+        do: [],
+        else: ["JUKEBOX_STRIP_CONTROL must be valid for the strip to follow the screen"]
+
+    {follow_theme, theme_errors} = collect(boolean(env, "JUKEBOX_WLED_FOLLOW_THEME"))
+    {follow_tempo, tempo_errors} = collect(boolean(env, "JUKEBOX_WLED_FOLLOW_TEMPO"))
+
+    {numbers, number_errors} =
+      Enum.reduce(@ambience_numbers, {%{}, []}, fn {key, name, min, max}, {numbers, errors} ->
+        case integer(env, name, min, max) do
+          {:ok, number} -> {Map.put(numbers, key, number), errors}
+          {:error, message} -> {Map.put(numbers, key, nil), errors ++ [message]}
+        end
+      end)
+
+    errors = url_errors ++ strip_errors ++ theme_errors ++ tempo_errors ++ number_errors
+
+    base
+    |> Map.merge(numbers)
+    |> Map.merge(%{
+      status: if(errors == [], do: :enabled, else: :error),
+      wled_url: url,
+      follow_theme: follow_theme == true,
+      follow_tempo: follow_tempo == true,
+      errors: errors
+    })
   end
 
   defp sanitise_url(nil), do: nil

@@ -14,6 +14,13 @@ defmodule JukeboxWeb.JukeboxLive do
   never cause a render or a DOM patch; the `JukeboxLights` hook animates from
   them on its own.
 
+  The page samples the artwork to tint itself, and reports the colours it
+  found (`artwork_palette`) so the LED strip can follow them
+  (`Jukebox.Theme`). Only the kiosk on the jukebox itself is listened to: a
+  browser that connects from another machine shows the same page but cannot
+  change the lights. The report is validated on the server and only counts for
+  the artwork that is on screen.
+
   Development keyboard shortcuts (`dev_keys` config, compile-time) route
   through `Jukebox.Commands`, the same path the physical buttons use. The
   buttons themselves never pass through a browser: they are read on the
@@ -25,7 +32,7 @@ defmodule JukeboxWeb.JukeboxLive do
 
   import JukeboxWeb.JukeboxComponents
 
-  alias Jukebox.{Animation, AudioAnalysis, Commands, Playback}
+  alias Jukebox.{Animation, AudioAnalysis, Commands, Playback, Theme}
   alias Jukebox.AudioAnalysis.Frame
   alias JukeboxWeb.Presenter
 
@@ -52,6 +59,7 @@ defmodule JukeboxWeb.JukeboxLive do
      |> assign(
        page_title: "Jukebox",
        dev_keys?: @dev_keys,
+       local_kiosk?: local_kiosk?(socket),
        ready?: connected?(socket),
        feedback: nil,
        animation: Animation.get(),
@@ -100,9 +108,29 @@ defmodule JukeboxWeb.JukeboxLive do
     end
   end
 
+  # The colours the page computed for the artwork it shows. Nothing is
+  # rendered from them here, and a refused report is simply dropped.
+  def handle_event("artwork_palette", %{"key" => key} = params, socket) do
+    if socket.assigns.local_kiosk?, do: Theme.report(key, params["colors"])
+    {:noreply, socket}
+  end
+
   def handle_event(_event, _params, socket), do: {:noreply, socket}
 
   # -- internals ---------------------------------------------------------------
+
+  # The kiosk is the browser on the jukebox itself, so it connects from a
+  # loopback address. Anything else is a viewer.
+  defp local_kiosk?(socket) do
+    connected?(socket) and
+      case get_connect_info(socket, :peer_data) do
+        %{address: {127, _b, _c, _d}} -> true
+        %{address: {0, 0, 0, 0, 0, 0, 0, 1}} -> true
+        # 127.0.0.0/8 written as an IPv4-mapped IPv6 address.
+        %{address: {0, 0, 0, 0, 0, 0xFFFF, high, _low}} -> Bitwise.bsr(high, 8) == 127
+        _other -> false
+      end
+  end
 
   defp assign_view(socket, state) do
     view = Presenter.present(state)

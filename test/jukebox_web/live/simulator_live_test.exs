@@ -203,6 +203,139 @@ defmodule JukeboxWeb.SimulatorLiveTest do
     end
   end
 
+  describe "LED strip card" do
+    alias Jukebox.Hardware.Ambience
+    alias Jukebox.Hardware.Wled.Simulated, as: PretendWled
+
+    setup do
+      reset_strip()
+      on_exit(&reset_strip/0)
+      :ok
+    end
+
+    defp reset_strip do
+      Jukebox.Hardware.Power.Simulated.set_mode(:awake)
+      Jukebox.Hardware.Power.Monitor.snapshot()
+      PretendWled.reset()
+      for flag <- [:enabled, :follow_theme, :follow_tempo], do: Ambience.set(flag, true)
+      Ambience.refresh()
+      eventually(fn -> Ambience.status().sync == :active end)
+    end
+
+    defp refresh_card(view) do
+      send(view.pid, :refresh_strip)
+      render(view)
+    end
+
+    test "shows what the strip is asked to show, and the requests that said so", %{conn: conn} do
+      {:ok, view, _} = live_isolated(conn, JukeboxWeb.SimulatorLive)
+
+      assert has_element?(view, "#strip-card #strip-sync", "active")
+      assert has_element?(view, "#strip-power", "lit")
+      assert has_element?(view, "#strip-power", "on/off by power")
+      assert has_element?(view, "#strip-palette", "default")
+      assert has_element?(view, "#strip-palette .sim-swatch--sent", "#F7D96F")
+      assert has_element?(view, "#strip-effect", "waves → Colorwaves (fx 67, pal 4)")
+      assert has_element?(view, "#strip-segment", "0 (ok)")
+      assert has_element?(view, "#strip-tempo", "source disabled")
+      assert has_element?(view, "#strip-tempo", "(needs 0.45)")
+      # No button relies on a "value" attribute, which a browser overwrites.
+      refute has_element?(view, "#strip-card [phx-value-value]")
+      assert has_element?(view, "#strip-device", "Simulated WLED")
+      assert has_element?(view, "#strip-last", "acknowledged")
+      assert has_element?(view, "#strip-requests li code")
+      refute has_element?(view, "#strip-off")
+    end
+
+    test "the animation button changes the effect on the pretend controller", %{conn: conn} do
+      {:ok, view, _} = live_isolated(conn, JukeboxWeb.SimulatorLive)
+
+      Animation.set(:party)
+      eventually(fn -> hd(PretendWled.snapshot().state["seg"])["fx"] == 68 end)
+      eventually(fn -> has_element?(view, "#strip-effect", "party → Bpm (fx 68, pal 4)") end)
+      assert has_element?(view, "#strip-requests li code", "mode")
+    end
+
+    test "the switches are the ones of the running application", %{conn: conn} do
+      {:ok, view, _} = live_isolated(conn, JukeboxWeb.SimulatorLive)
+      assert has_element?(view, "#strip-flag-follow_tempo.is-active", "on")
+
+      view |> element("#strip-flag-follow_tempo") |> render_click()
+      assert %{follow_tempo?: false, follow_theme?: true} = Ambience.status().flags
+      assert has_element?(view, "#strip-flag-follow_tempo:not(.is-active)", "off")
+
+      view |> element("#strip-flag-enabled") |> render_click()
+      assert Ambience.status().sync == :disabled
+      assert has_element?(view, "#strip-sync", "disabled")
+
+      # Values the page never offers are ignored.
+      render_hook(view, "strip_flag", %{"flag" => "wled_url", "to" => "on"})
+      render_hook(view, "strip_flag", %{"flag" => "enabled", "to" => "http://elsewhere.test"})
+      assert Ambience.status().sync == :disabled
+
+      # What a browser really sends for a click on a button: its attributes,
+      # plus the button's own (empty) value.
+      render_hook(view, "strip_flag", %{"flag" => "enabled", "to" => "on", "value" => ""})
+      assert Ambience.status().flags.enabled?
+      render_hook(view, "strip_flag", %{"flag" => "enabled", "to" => "off", "value" => ""})
+      assert Ambience.status().sync == :disabled
+
+      view |> element("button", "Reset everything") |> render_click()
+      assert %{enabled?: true, follow_theme?: true, follow_tempo?: true} = Ambience.status().flags
+    end
+
+    test "standby is shown as suppressed, with WLED switched off", %{conn: conn} do
+      {:ok, view, _} = live_isolated(conn, JukeboxWeb.SimulatorLive)
+
+      Jukebox.Hardware.Power.Simulated.set_mode(:standby)
+      Jukebox.Hardware.Power.Monitor.snapshot()
+      eventually(fn -> PretendWled.snapshot().state["on"] == false end)
+
+      eventually(fn -> has_element?(view, "#strip-sync", "suppressed") end)
+      assert has_element?(view, "#strip-power", "dark (:standby)")
+      assert has_element?(view, "#strip-requests li code", "off")
+    end
+
+    test "the pretend controller can be unreachable, restarted and changed by hand", %{conn: conn} do
+      {:ok, view, _} = live_isolated(conn, JukeboxWeb.SimulatorLive)
+      assert has_element?(view, "#wled-ok.is-active")
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        view |> element("#wled-down") |> render_click()
+        assert %{mode: :down} = PretendWled.snapshot()
+        assert has_element?(view, "#wled-down.is-active")
+
+        Animation.set(:chase)
+        eventually(fn -> Ambience.status().sync == :offline end)
+        assert refresh_card(view) =~ "next try in"
+        assert has_element?(view, "#strip-sync", "offline")
+        assert has_element?(view, "#strip-last", "last error :unreachable")
+      end)
+
+      view |> element("#wled-ok") |> render_click()
+      eventually(fn -> Ambience.status().sync == :active end)
+
+      view |> element("#wled-manual_off") |> render_click()
+      assert PretendWled.snapshot().state["on"] == false
+      view |> element("#wled-manual_rainbow") |> render_click()
+      assert hd(PretendWled.snapshot().state["seg"])["fx"] == 9
+      view |> element("#wled-restart") |> render_click()
+      assert %{"on" => true, "seg" => [%{"fx" => 0}]} = PretendWled.snapshot().state
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        view |> element("#wled-firmware_no_chase") |> render_click()
+        eventually(fn -> refresh_card(view) =~ "Chase 3) is not in this firmware" end)
+      end)
+
+      view |> element("#wled-firmware_full") |> render_click()
+      eventually(fn -> Ambience.status().effect.name == "Chase 3" end)
+
+      # An action the page never offers does nothing.
+      render_hook(view, "wled", %{"action" => "upload_firmware"})
+      assert %{mode: :ok} = PretendWled.snapshot()
+    end
+  end
+
   test "without the simulated analyser the audio card only names the source", %{conn: conn} do
     {:ok, view, _} = live_isolated(conn, JukeboxWeb.SimulatorLive)
     assert has_element?(view, "#audio-card #audio-source code", "disabled")

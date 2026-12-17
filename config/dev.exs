@@ -70,6 +70,7 @@ config :jukebox, :input, {Jukebox.Inputs.Fake, debounce_ms: 80}
 config :jukebox, Jukebox.Hardware,
   power: :simulated,
   allow_simulated: true,
+  wled: :simulated,
   env: %{
     "JUKEBOX_BUTTONS_ENABLED" => "true",
     "JUKEBOX_BUTTONS_SOURCE" => "simulated",
@@ -81,7 +82,11 @@ config :jukebox, Jukebox.Hardware,
     "JUKEBOX_BUTTON_ANIMATION_NEXT" => "709",
     "JUKEBOX_BUTTON_BRIGHTNESS_DOWN" => "710",
     "JUKEBOX_BUTTON_BRIGHTNESS_UP" => "711",
-    "JUKEBOX_BRIGHTNESS_BACKEND" => "simulated"
+    "JUKEBOX_BRIGHTNESS_BACKEND" => "simulated",
+    # The strip follows the screen through a pretend WLED controller (the
+    # address is never contacted). See docs/wled-ambience.md.
+    "JUKEBOX_WLED_AMBIENCE_ENABLED" => "true",
+    "JUKEBOX_WLED_URL" => "http://wled.simulated"
   }
 
 # A fake analyser, so the audio-reactive animation can be worked on without

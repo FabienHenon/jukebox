@@ -20,7 +20,7 @@ defmodule Jukebox.Hardware do
       /opt/jukebox/bin/jukebox rpc 'IO.inspect(Jukebox.Hardware.status(), limit: :infinity)'
   """
 
-  alias Jukebox.Hardware.{Brightness, Buttons, Config, Lights}
+  alias Jukebox.Hardware.{Ambience, Brightness, Buttons, Config, Lights}
   alias Jukebox.Hardware.Power.Monitor
 
   @hardware_commands [:toggle_disco, :toggle_strip, :brightness_down, :brightness_up]
@@ -66,6 +66,9 @@ defmodule Jukebox.Hardware do
       ready, configured bounds and default, the desired and the applied
       software coefficient (this is dimming of the picture, not the
       monitor's backlight)
+    * `:ambience` - the strip following the screen through WLED: whether it
+      is in step, the colours and effect asked for, the tempo being followed
+      and the latest requests (`Jukebox.Hardware.Ambience.status/1`)
     * `:recent_error` - the last problem of each subsystem that has one
 
   A part that is not running is reported as `{:error, :not_running}`.
@@ -76,6 +79,7 @@ defmodule Jukebox.Hardware do
     buttons = safe(fn -> Buttons.status() end)
     lights = safe(fn -> Lights.status() end)
     brightness = safe(fn -> Brightness.status() end)
+    ambience = safe(fn -> Ambience.status() end)
     power = Monitor.snapshot()
 
     %{
@@ -84,18 +88,22 @@ defmodule Jukebox.Hardware do
       power: Map.put(power, :stale_after_ms, Jukebox.Hardware.Power.StateFile.max_age_ms()),
       lights: lights,
       brightness: brightness,
-      recent_error: recent_errors(config, buttons, power, lights, brightness)
+      ambience: ambience,
+      recent_error: recent_errors(config, buttons, power, lights, brightness, ambience)
     }
   end
 
-  defp recent_errors(config, buttons, power, lights, brightness) do
+  defp recent_errors(config, buttons, power, lights, brightness, ambience) do
     [
       configuration: if(Config.errors(config) != [], do: Config.errors(config)),
       buttons: is_map(buttons) && buttons.last_problem,
       power: power.reason,
       disco: is_map(lights) && lights.disco.last_error,
       strip: is_map(lights) && lights.strip.last_error,
-      brightness: is_map(brightness) && brightness.last_error
+      brightness: is_map(brightness) && brightness.last_error,
+      # Only while it is failing: an old error that was followed by a success
+      # is history, shown in the ambience status itself.
+      ambience: is_map(ambience) && ambience[:sync] == :offline && ambience[:last_error]
     ]
     |> Enum.filter(fn {_subsystem, error} -> error not in [nil, false] end)
     |> Map.new()

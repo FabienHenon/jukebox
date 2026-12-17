@@ -19,6 +19,9 @@ defmodule Jukebox.Application do
       Jukebox.Playback.Server,
       # Animation style selected by the physical button (display state).
       Jukebox.Animation,
+      # Accent colours of the screen (defaults, or reported by the kiosk for
+      # the artwork), for whatever follows them outside a browser.
+      Jukebox.Theme,
       JukeboxWeb.Endpoint,
       # External integrations (metadata source, remote control, physical
       # input) start last: a missing broker or Shairport Sync never delays or
